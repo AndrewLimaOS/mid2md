@@ -21,6 +21,11 @@ kept, discarded, and why.
 > does: MIDI → Mega Drive (Genesis).
 
 Author: **Andrew Lima**. MIT license (see `LICENSE`).
+> **AI assistance notice:** MID2MD is Andrew Lima's project,
+> developed with AI assistance (Muse). The ideas, musical rules,
+> decisions and final verdict are his; the AI helped implement,
+> measure and document.
+
 An original example lives in `exemplos/` (a MIDI composed for this
 repository plus the generated arrangement).
 
@@ -72,9 +77,11 @@ python3 mid2md.py <input.mid> --mp3 <guide.mp3> --vocal -o <output_dir>
 python3 mid2md.py a.mid b.mid c.mid -o <output_dir>
 python3 mid2md.py a.mid --midi b.mid --mp3 guide.mp3 -o <output_dir>
 
-# MP3/audio without MIDI (transcribe with Basic Pitch, then arrange)
+# MP3/audio without MIDI: stems (vocals/bass/drums/other) + per-role
+# transcription are the DEFAULT when the separator is installed
 python3 mid2md.py <input.mp3> -o <output_dir>
-python3 mid2md.py <input.mp3> --separar -o <output_dir>  # Demucs stems
+python3 mid2md.py <input.mp3> --sem-separar -o <output_dir>  # whole mix
+python3 mid2md.py <input.mp3> --vocal -o <output_dir>  # + real voice on PCM2
 ```
 
 Windows/Mac/Linux: the core (arrangement + `.fur`/`.bin`/`.asm` +
@@ -302,7 +309,8 @@ Arrangement rules with vocals:
 - **Mix**: the band is turned down a little (FM/PSG/noise/drums)
   so the voice sits in front; the voice goes through gentle
   compression and saturation for intelligibility on PCM.
-- Only in the **DualPCM** profile and only with an `--mp3` guide.
+- Only in the **DualPCM** profile, with an `--mp3` guide or with
+  audio-only input (voice from the stem separation).
   In mono PCM the voice would take the only PCM and the whole drum
   kit would fall to noise; in SMPS there is no voice sample — in
   those profiles the program stops with a clear error. **Off by
@@ -327,11 +335,18 @@ a short sung phrase. And the **rights to the extracted voice belong
 to whoever recorded it** — private/study use; publishing is the
 publisher's decision and risk.
 
-**Without MIDI (transcription):** pass the audio as input.
+**Without MIDI (stem transcription):** pass the audio as input.
+With the separator installed, the default separates the stems
+(vocals/bass/drums/other) and transcribes **each role in its
+place**; without a separator it falls back to the whole mix with a
+declared warning (`--separar` explicitly requires the separator
+and stops with install instructions; `--sem-separar` forces the
+mix).
 
 ```sh
-python3 mid2md.py song.mp3 -o out            # .mp3/.wav/.ogg/.flac
-python3 mid2md.py song.mp3 --separar -o out  # Demucs stems first
+python3 mid2md.py song.mp3 -o out            # stems (default) + arrangement
+python3 mid2md.py song.mp3 --sem-separar -o out  # whole mix
+python3 mid2md.py song.mp3 --vocal -o out    # + real voice on PCM2
 ```
 
 Transcription is done by **Basic Pitch** (Spotify), which must be
@@ -348,16 +363,33 @@ python3 -m pip install 'basic-pitch[onnx]'
 
 The `[onnx]` variant avoids the heavy TensorFlow; Python 3.10/3.11
 recommended. `pip install -r requirements-mp3.txt` also works.
-`--separar` uses **Demucs** (heavy, PyTorch) to separate
-vocals/bass/other and transcribe each stem into its own MIDI
-channel (drums are not transcribed). The output keeps
-**`transcrito.mid`** for you to review and fix before trusting the
-arrangement: dense-mix transcription makes mistakes, ghost notes
-appear and drums vanish — it is a draft, never 1:1. Measured in
-testing (DualPCM render transcribed back to MIDI): 960 notes
-transcribed, onset precision 61.8% and recall 35.8% against the
-original MIDI's melodic notes (50 ms tolerance). With the
-launchers, drag just the `.mp3`/`.wav`.
+Stems come from **Demucs htdemucs** via audio-separator (the same
+installer as `--vocal`; the classic `demucs` executable is also
+detected; `--separar-modelo htdemucs_ft.yaml` is more accurate and
+slower, `htdemucs_6s.yaml` also separates guitar and piano).
+Separation is **cached by audio hash**. Each role is transcribed
+in its place: **vocals → melody**, **bass → low monophonic bass
+line**, **other → harmony** (without doubling melody/bass note
+for note) and **drums → onsets detected from the stem** by band
+(low = kick, mid/high = snare, weak high = hat; no Basic Pitch).
+Tempo is **estimated from the drum stem** so the grid lands on
+the beat (`--bpm` overrides). With `--vocal` together, the stem
+voice plays on PCM2 replacing the FM melody where it sings. The
+output keeps **`transcrito.mid`** for you to review and fix
+before trusting the arrangement: it is a draft, never 1:1.
+
+Measured on a 31 s worship chorus excerpt (MP3 only, against the
+same song's reference MIDI; melody compared at the voice's
+octave): **with stems** melody precision 30.7%/recall 47.7%,
+bass 21.6%/35.5%, snare 75%/100%, kick 24.4%/76%, estimated BPM
+exact (62.0); **without stems** (mix) melody 7.4%/35.4%, bass
+2.6%/25.8% and zero drums. Limits: pedal hat/ride in the stem
+often become kick (low-end leakage), harmony transcribed from
+the "other" stem is the weakest part (complete triad ~37% in
+both modes on that excerpt), and ghost notes/octave errors
+happen. On the mix test (render transcribed back to MIDI):
+precision 61.8%, recall 35.8%. With the launchers, drag just the
+`.mp3`/`.wav`.
 
 To import into modifiable games, see
 [`docs/compatibilidade.md`](docs/compatibilidade.md) (Portuguese):
@@ -366,6 +398,88 @@ MDSDRV, XGM2, Furnace/DefleMask, VGM) — there is no universal
 patch, because inserting into a specific ROM depends on that game's
 disassembly/space. MID2MD generates each family's importable file
 plus the guide.
+
+#### Custom patches: DX7 SysEx and ripped instruments (`--patch`)
+
+Bring your own timbre instead of the built-in family patch —
+DX7 SysEx banks, instruments ripped from Mega Drive games, or
+patches from your own synths:
+
+```bash
+# patch on the melody (selector by name or number inside a bank)
+python3 mid2md.py song.mid --patch bank.syx:"E.PIANO 1" -o out
+# swap one family/function
+python3 mid2md.py song.mid \
+  --patch-familia piano=bank.syx:"E.PIANO 1" \
+  --patch-familia cordas_ensemble=bank.syx:"STRINGS 1" \
+  --patch-familia baixo=ripped.tfi -o out
+# a personal folder: files named after the family/function
+# (piano.syx, melodia.tfi, baixo.opm, coro.fui...)
+python3 mid2md.py song.mid --patches my-patches/ -o out
+```
+
+Supported formats: **`.syx`** Yamaha DX7 (32-voice VMEM bank and
+single-voice VCED), **`.fui`** Furnace FM, **`.opm`** VOPM/YM2151,
+**`.tfi`** TFM Music Maker, **`.dmp`** DefleMask Genesis preset.
+GenMDM SysEx and `.wopn`/`.vgi`/`.y12` are not supported yet.
+The audit (`patches_personalizados`) records which patch went to
+which family/function, its origin file and the conversion note;
+the instrument keeps the patch's name in the `.fur`. Without a
+patch request, output is bit-for-bit identical to before.
+
+**DX7 conversion is a translation, not identity.** The DX7 has 6
+operators; the YM2612 has 4. MID2MD keeps the algorithm's
+carriers with the highest output level (up to 3) and fills the
+remaining slots with the strongest modulators, picks the closest
+YM2612 algorithm (1 carrier → alg 0, 2 → alg 4, 3 → alg 6,
+4 → alg 7), maps the 4-stage DX7 envelope onto AR/DR/D2R/SL/RR
+and carries feedback over directly. LFO, pitch EG and keyboard
+level scaling have no equivalent and are dropped. The result
+keeps the patch's character (an E.PIANO still sounds like an
+FM electric piano), but it is a 4-operator reading of a
+6-operator voice.
+
+Where to get patches legally: your own synths' dumps, banks you
+bought or that are freely shared (for example the DX7 VRC banks
+at yamahablackboxes.com, VRC101–VRC112), and instruments you rip
+from your own games/tools (Furnace/DefleMask export `.fui`/`.dmp`).
+This repository ships no third-party patches.
+
+### Tracker .mod: sample -> instrument translator (`--mod-sample`)
+
+```sh
+# ProTracker .mod (4-channel M.K. and 6/8-channel variants):
+# samples are translated one by one (see below)
+python3 mid2md.py song.mod -o out
+python3 mid2md.py song.mod --mod-sample pcm -o out  # force PCM
+python3 mid2md.py song.mod --mod-sample fm -o out   # force FM
+```
+
+A tracker has no GM instruments, it has **samples** — so MID2MD
+has a **sample -> instrument translator**: it analyzes each sample
+(name, length, loop, envelope, spectrum, noise vs. tone) and
+decides, with the reason recorded in the audit (`mod.decisoes`):
+
+| Sample | Decision (`auto`) | Why |
+|---|---|---|
+| drums by name, or short percussive/noisy | **drum PCM/noise** | kick on PCM1, snare on PCM2, hat/ride on noise — the real sample at 13,750 Hz |
+| short melodic one-shot (< 0.4 s, no loop) | **PCM** | the real sample preserves the attack (budget: 2 channels, drums first) |
+| sustained melodic with loop | **approximate FM patch** | spectral analysis (fundamental, harmonics, envelope) builds a 4-op FM patch imitating the character |
+| square wave with loop | **PSG** | the SN76489 square is the natural translation |
+| long sample without loop | **approximate FM** | whole-sample PCM would blow the budget/memory |
+
+`--mod-sample pcm|fm` forces the path (percussion stays on drums).
+Tracker effects: volume (Cxx/Axx), speed/tempo (Fxx), position
+jump (Bxx), pattern break (Dxx), note cut/delay (ECx/EDx), sample
+offset (9xx) and portamento/slide approximated in pitch are
+applied; arpeggio (0xx), vibrato (4xx/6xx), tremolo (7xx) and pan
+(8xx) do not translate to the sixteenth-note grid — they are
+counted in the audit, not faked. Honest limits: an FM patch from a
+sample is **not cloning** (formants/noise do not become FM); long
+PCM samples are truncated at 1.2 s (declared); sample rights
+belong to whoever made the .mod, and the arrangement carries the
+PCM samples it decided on. XM/IT/S3M are a next step. An original
+example module is in `exemplos/vidro-e-sol.mod`.
 
 ### Several MIDIs of the same song
 
@@ -661,6 +775,11 @@ descartado e por quê.
 > Super Magic Drive. MID2MD diz o que faz: MIDI → Mega Drive.
 
 Autor: **Andrew Lima**. Licença MIT (ver `LICENSE`).
+> **Aviso de auxílio de IA:** o MID2MD é um projeto de Andrew
+> Lima, desenvolvido com auxílio de IA (Muse). As ideias, as
+> regras musicais, as decisões e o veredito final são dele; a IA
+> ajudou a implementar, medir e documentar.
+
 Exemplo original em `exemplos/` (MIDI composto para este
 repositório + arranjo gerado).
 
@@ -708,9 +827,11 @@ python3 mid2md.py <entrada.mid> --mp3 <guia.mp3> --sem-refinar -o <dir_saida>
 python3 mid2md.py a.mid b.mid c.mid -o <dir_saida>
 python3 mid2md.py a.mid --midi b.mid --mp3 guia.mp3 -o <dir_saida>
 
-# MP3/áudio sem MIDI (transcreve com Basic Pitch e arranja)
+# MP3/áudio sem MIDI: stems (vocal/baixo/bateria/resto) + transcrição
+# por papel são o PADRÃO quando o separador está instalado
 python3 mid2md.py <entrada.mp3> -o <dir_saida>
-python3 mid2md.py <entrada.mp3> --separar -o <dir_saida>  # stems via Demucs
+python3 mid2md.py <entrada.mp3> --sem-separar -o <dir_saida>  # mix inteira
+python3 mid2md.py <entrada.mp3> --vocal -o <dir_saida>  # + voz no PCM2
 ```
 
 Windows/Mac/Linux: o núcleo (arranjo + `.fur`/`.bin`/`.asm` +
@@ -931,7 +1052,8 @@ Regras do arranjo com vocal:
 - **Mix**: a banda é rebaixada um pouco (FM/PSG/noise/bateria)
   para a voz sentar na frente; a voz passa por compressão suave
   e saturação para inteligibilidade no PCM.
-- Só no perfil **DualPCM** e só com `--mp3` guia. No PCM mono a
+- Só no perfil **DualPCM**, com `--mp3` guia ou com áudio
+  sozinho (voz da separação de stems). No PCM mono a
   voz tomaria o único PCM e a bateria inteira cairia para o
   noise; no SMPS não há sample de voz — nesses perfis o programa
   para com erro claro. **Desligado por padrão**: sem `--vocal`, o
@@ -955,11 +1077,17 @@ sample vocal da música inteira tem **megabytes**: cabe em
 quem a gravou** — uso privado/estudo; publicar é decisão e risco
 de quem publica.
 
-**Sem MIDI (transcrição):** passe o áudio como entrada.
+**Sem MIDI (transcrição com stems):** passe o áudio como entrada.
+Com o separador instalado, o padrão é separar os stems
+(vocal/baixo/bateria/resto) e transcrever **cada papel no seu
+lugar**; sem separador, cai p/ a mix inteira com aviso declarado
+(`--separar` explícito exige o separador e para com a instrução de
+instalação; `--sem-separar` força a mix).
 
 ```sh
-python3 mid2md.py musica.mp3 -o saida            # .mp3/.wav/.ogg/.flac
-python3 mid2md.py musica.mp3 --separar -o saida  # stems (Demucs) antes
+python3 mid2md.py musica.mp3 -o saida            # stems (padrão) + arranjo
+python3 mid2md.py musica.mp3 --sem-separar -o saida  # mix inteira
+python3 mid2md.py musica.mp3 --vocal -o saida    # + voz de verdade no PCM2
 ```
 
 Quem transcreve é o **Basic Pitch** (Spotify), que precisa estar
@@ -976,14 +1104,31 @@ python3 -m pip install 'basic-pitch[onnx]'
 
 A variante `[onnx]` evita o TensorFlow pesado; recomendado Python
 3.10/3.11. Também dá p/ usar `pip install -r requirements-mp3.txt`.
-`--separar` usa o **Demucs** (pesado, PyTorch) p/ separar
-vocals/bass/other e transcrever cada stem num canal MIDI próprio
-(bateria não é transcrita). A saída guarda **`transcrito.mid`** p/
-você revisar e corrigir antes de confiar no arranjo: transcrição de
-mix densa erra, notas fantasmas aparecem e a bateria some — é
-rascunho, nunca 1:1. Medido em teste (render DualPCM de volta p/
-MIDI): 960 notas transcritas, precisão de onset 61,8% e recall
-35,8% contra as notas melódicas do MIDI original (tolerância 50 ms).
+Os stems vêm do **Demucs htdemucs** via audio-separator (o mesmo
+instalador do `--vocal`; executável `demucs` clássico também é
+detectado; `--separar-modelo htdemucs_ft.yaml` é mais preciso e
+mais lento, `htdemucs_6s.yaml` separa também guitarra e piano).
+A separação fica em **cache por hash do áudio**. Cada papel é
+transcrito no seu lugar: **vocal → melodia**, **baixo → linha de
+baixo** grave e monofônica, **resto → harmonia** (sem dobrar
+melodia/baixo nota a nota) e **bateria → onsets detectados do
+stem** por banda (grave = kick, médio/agudo = snare, agudo fraco
+= hat; sem Basic Pitch). O andamento é **estimado do stem de
+bateria** p/ a grade cair no tempo (`--bpm` manda). Com `--vocal`
+junto, a voz do stem vocal toca no PCM2 substituindo a melodia
+FM onde canta. A saída guarda **`transcrito.mid`** p/ você revisar
+e corrigir antes de confiar no arranjo: é rascunho, nunca 1:1.
+
+Medido num trecho de refrão de louvor (31 s, só pelo MP3, contra o
+MIDI de referência da mesma música; melodia comparada na oitava
+da voz): **com stems** melodia precisão 30,7%/recall 47,7%, baixo
+21,6%/35,5%, snare 75%/100%, kick 24,4%/76%, BPM estimado exato
+(62,0); **sem stems** (mix) melodia 7,4%/35,4%, baixo
+2,6%/25,8% e bateria zero. Limites: hat pedal/ride do stem
+costumam virar kick (vazamento grave), a harmonia transcrita do
+stem "resto" é a parte mais fraca (tríade completa ~37% nos dois
+modos nesse trecho) e nota fantasma/erro de oitava acontecem.
+Na mix (render de volta p/ MIDI): precisão 61,8%, recall 35,8%.
 Nos lançadores, arraste só o `.mp3`/`.wav`.
 
 Para importar em jogos modificáveis, veja
@@ -992,6 +1137,88 @@ por **família de driver** (SMPS, GEMS, Echo, Fractal, MDSDRV, XGM2,
 Furnace/DefleMask, VGM) — não existe patch universal, porque a
 inserção numa ROM específica depende do disassembly/espaço daquele
 jogo. O MID2MD gera o arquivo importável de cada família + o guia.
+
+#### Patches personalizados: SysEx DX7 e instrumentos ripados (`--patch`)
+
+Traga o seu timbre em vez do patch interno da família — bancos
+SysEx de DX7, instrumentos ripados de jogos de Mega Drive ou
+patches dos seus próprios synths:
+
+```bash
+# patch na melodia (seletor por nome ou número dentro do banco)
+python3 mid2md.py musica.mid --patch banco.syx:"E.PIANO 1" -o saida
+# troca uma família/função
+python3 mid2md.py musica.mid \
+  --patch-familia piano=banco.syx:"E.PIANO 1" \
+  --patch-familia cordas_ensemble=banco.syx:"STRINGS 1" \
+  --patch-familia baixo=ripado.tfi -o saida
+# pasta pessoal: arquivos nomeados pela família/função
+# (piano.syx, melodia.tfi, baixo.opm, coro.fui...)
+python3 mid2md.py musica.mid --patches meus-patches/ -o saida
+```
+
+Formatos suportados: **`.syx`** Yamaha DX7 (banco VMEM de 32
+vozes e voz única VCED), **`.fui`** Furnace FM, **`.opm`**
+VOPM/YM2151, **`.tfi`** TFM Music Maker, **`.dmp`** preset
+Genesis do DefleMask. GenMDM SysEx e `.wopn`/`.vgi`/`.y12`
+ainda não. A auditoria (`patches_personalizados`) registra qual
+patch foi para qual família/função, o arquivo de origem e a nota
+de conversão; o instrumento mantém o nome do patch no `.fur`.
+Sem pedido de patch, a saída é bit a bit idêntica à de antes.
+
+**A conversão DX7 é tradução, não identidade.** O DX7 tem 6
+operadores; o YM2612 tem 4. O MID2MD mantém os carriers do
+algoritmo com maior nível de saída (até 3) e completa as vagas
+com os moduladores mais fortes, escolhe o algoritmo YM2612 mais
+próximo (1 carrier → alg 0, 2 → alg 4, 3 → alg 6, 4 → alg 7),
+mapeia o envelope de 4 estágios do DX7 para AR/DR/D2R/SL/RR e
+leva o feedback direto. LFO, pitch EG e level scaling não têm
+equivalente e são descartados. O resultado mantém o caráter do
+patch (um E.PIANO continua soando como piano elétrico FM), mas é
+uma leitura de 4 operadores de uma voz de 6.
+
+Onde conseguir patches legalmente: dumps dos seus synths, bancos
+comprados ou compartilhados livremente (por exemplo os bancos
+VRC do DX7 em yamahablackboxes.com, VRC101–VRC112) e
+instrumentos ripados dos seus jogos/ferramentas (Furnace/
+DefleMask exportam `.fui`/`.dmp`). Este repositório não inclui
+patch de terceiros.
+
+### Tracker .mod: tradutor sample -> instrumento (`--mod-sample`)
+
+```sh
+# .mod ProTracker (4 canais M.K. e variantes 6/8 canais): os
+# samples são traduzidos um a um (ver abaixo)
+python3 mid2md.py musica.mod -o saida
+python3 mid2md.py musica.mod --mod-sample pcm -o saida  # força PCM
+python3 mid2md.py musica.mod --mod-sample fm -o saida   # força FM
+```
+
+Tracker não tem instrumento GM, tem **samples** — então o MID2MD
+tem um **tradutor sample -> instrumento**: analisa cada sample
+(nome, duração, loop, envelope, espectro, ruído x tom) e decide,
+com o motivo registrado na auditoria (`mod.decisoes`):
+
+| Sample | Decisão (`auto`) | Por quê |
+|---|---|---|
+| bateria pelo nome ou percussivo/ruidoso curto | **PCM/noise de bateria** | kick no PCM1, snare no PCM2, hat/ride no noise — sample de verdade a 13.750 Hz |
+| one-shot melódico curto (< 0,4 s, sem loop) | **PCM** | o sample de verdade preserva o ataque (orçamento: 2 canais, bateria tem prioridade) |
+| melódico sustentado com loop | **patch FM aproximado** | análise espectral (fundamental, harmônicos, envelope) gera FM 4-op que imita o caráter |
+| onda quadrada em loop | **PSG** | quadrada do SN76489 é a tradução natural |
+| sample longo sem loop | **FM aproximado** | PCM inteiro estouraria orçamento/memória |
+
+`--mod-sample pcm|fm` força o caminho (percussão continua na
+bateria). Efeitos de tracker: volume (Cxx/Axx), speed/tempo (Fxx),
+position jump (Bxx), pattern break (Dxx), note cut/delay (ECx/EDx),
+sample offset (9xx) e portamento/slide aproximados no pitch são
+aplicados; arpejo (0xx), vibrato (4xx/6xx), tremolo (7xx) e pan
+(8xx) não traduzem p/ a grade de semicolcheia — são contados na
+auditoria, não fingidos. Limites honestos: patch FM de sample
+**não é clonagem** (formante/ruído não vira FM); sample PCM longo
+é truncado em 1,2 s (declarado); direitos dos samples são de quem
+fez o .mod, e o arranjo carrega os samples PCM decididos.
+XM/IT/S3M ficam como próximo passo. Um módulo de exemplo original
+está em `exemplos/vidro-e-sol.mod`.
 
 ### Vários MIDIs da mesma música
 

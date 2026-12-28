@@ -398,6 +398,1182 @@ PATCHES = {
                         (5, 3, 30, 16, 8, 3, 2, 7), (5, 2, 32, 16, 8, 3, 2, 7)]),
 }
 
+
+# ---------------------------------------------------------------------
+# 2b. Patches personalizados: SysEx DX7 e instrumentos ripados
+# (.fui/.opm/.tfi/.dmp). Ideia: a pessoa traz o timbre que quer
+# (--patch/--patch-familia/--patches) em vez do patch interno da
+# familia. Sem patch pedido, nada muda (regressao bit a bit).
+# GenMDM SysEx e .wopn/.vgi/.y12 ficaram de fora por ora.
+# ---------------------------------------------------------------------
+
+
+class PatchError(Exception):
+    pass
+
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, int(round(v))))
+
+
+# ------------------------------------------------------------------
+# DX7 SysEx: 6 operadores -> 4 (tradução, não identidade)
+# ------------------------------------------------------------------
+# Carriers típicos por algoritmo DX7 (1-32), p/ decidir o papel de
+# cada operador na redução. Aproximação documentada: nos algoritmos
+# de pilhas os carriers são os ops ímpares baixos; nos aditivos,
+# quase todos. O que decide a seleção final é nível + papel.
+_DX7_CARRIERS = {
+    1: (1, 3), 2: (1, 3), 3: (1, 3), 4: (1, 3), 5: (1, 3, 5),
+    6: (1, 3, 5), 7: (1, 3), 8: (1, 3), 9: (1, 3), 10: (1, 3),
+    11: (1, 3), 12: (1, 3), 13: (1, 3), 14: (1, 3), 15: (1, 3),
+    16: (1,), 17: (1,), 18: (1,), 19: (1, 2, 3), 20: (1, 2, 3),
+    21: (1, 2, 3, 4), 22: (1, 2, 3, 4), 23: (1, 2, 3, 4),
+    24: (1, 2, 3, 4), 25: (1, 2, 3, 4, 5), 26: (1, 2, 3),
+    27: (1, 2, 3), 28: (1, 2, 3, 4), 29: (1, 2, 3, 4),
+    30: (1, 2, 3, 4), 31: (1, 2, 3, 4, 5), 32: (1, 2, 3, 4, 5, 6),
+}
+
+
+def _dx7_op_packed(b):
+    """17 bytes VMEM -> dict do operador."""
+    return dict(
+        rates=list(b[0:4]), levels=list(b[4:8]),
+        bp=b[8], ld=b[9], rd=b[10],
+        lc=b[11] & 3, rc=(b[11] >> 2) & 3,
+        rs=b[12] & 7, detune=(b[12] >> 3) & 15,
+        ams=b[13] & 3, kvs=(b[13] >> 2) & 7,
+        out=b[14], mode=b[15] & 1, coarse=(b[15] >> 1) & 31,
+        fine=b[16])
+
+
+def _dx7_op_unpacked(b):
+    """21 bytes VCED -> dict do operador."""
+    return dict(
+        rates=list(b[0:4]), levels=list(b[4:8]),
+        bp=b[8], ld=b[9], rd=b[10], lc=b[11], rc=b[12],
+        rs=b[13], ams=b[14], kvs=b[15], out=b[16], mode=b[17],
+        coarse=b[18], fine=b[19], detune=b[20])
+
+
+def _dx7_voices(data):
+    """Extrai vozes (ops op1..op6, alg, fb, nome) de um .syx DX7.
+    Aceita banco VMEM (32 vozes), voz única VCED e os payloads crus
+    de 4096/155/128 bytes."""
+    msgs = []
+    i = 0
+    while i < len(data):
+        if data[i] == 0xF0:
+            j = data.find(b'\xF7', i)
+            if j < 0:
+                break
+            msgs.append(data[i:j + 1])
+            i = j + 1
+        else:
+            i += 1
+    voices = []
+    for m in msgs:
+        if len(m) < 8 or m[1] != 0x43:
+            continue
+        fmt = m[3]
+        count = (m[4] << 7) | m[5]
+        payload = m[6:6 + count]
+        if fmt == 0x09 and len(payload) >= 4096:
+            for v in range(32):
+                voices.append(_dx7_packed_voice(
+                    payload[v * 128:(v + 1) * 128]))
+        elif fmt == 0x00 and len(payload) >= 155:
+            voices.append(_dx7_unpacked_voice(payload[:155]))
+    if not voices:
+        if len(data) >= 4096 and len(data) % 128 == 0:
+            for v in range(len(data) // 128):
+                voices.append(_dx7_packed_voice(
+                    data[v * 128:(v + 1) * 128]))
+        elif len(data) == 155:
+            voices.append(_dx7_unpacked_voice(data))
+        elif len(data) == 128:
+            voices.append(_dx7_packed_voice(data))
+    if not voices:
+        raise PatchError('nenhuma voz DX7 encontrada no SysEx '
+                         '(esperado banco VMEM ou voz VCED Yamaha)')
+    return voices
+
+
+def _dx7_packed_voice(b):
+    ops = [_dx7_op_packed(b[i * 17:(i + 1) * 17]) for i in range(6)]
+    ops.reverse()  # arquivo guarda OP6..OP1
+    nome = ' '.join(bytes(b[118:128]).decode('ascii', 'replace').split())
+    return dict(ops=ops, alg=(b[110] & 31) + 1, fb=b[111] & 7,
+                nome=nome or 'DX7')
+
+
+def _dx7_unpacked_voice(b):
+    ops = [_dx7_op_unpacked(b[i * 21:(i + 1) * 21])
+           for i in range(6)]
+    ops.reverse()
+    nome = ' '.join(bytes(b[145:155]).decode('ascii', 'replace').split())
+    return dict(ops=ops, alg=(b[134] & 31) + 1, fb=b[135] & 7,
+                nome=nome or 'DX7')
+
+
+def _dx7_env(op, carrier, tl_ref):
+    """Envelope/nível DX7 (0-99) -> parâmetros YM2612."""
+    r, l = op['rates'], op['levels']
+    if carrier:
+        tl = _clamp(4 + (tl_ref - op['out']) * 1.2, 0, 90)
+    else:
+        # nível do modulador = índice de modulação; escala
+        # logarítmica aproximada dos dois chips
+        tl = _clamp((99 - op['out']) * 1.05, 0, 110)
+    ar = _clamp(31 * (r[0] / 99.0) ** 0.65, 1, 31) if l[0] > 0 \
+        else _clamp(31 * (r[1] / 99.0) ** 0.65, 1, 31)
+    dr = _clamp(31 * (r[1] / 99.0) ** 0.8, 0, 31)
+    d2r = _clamp(31 * (r[2] / 99.0) ** 0.9, 0, 31)
+    sl = _clamp((99 - l[2]) * 15 / 99.0, 0, 15)
+    rr = _clamp(15 * (r[3] / 99.0) ** 0.8, 1, 15)
+    if op['mode'] == 1:      # frequência fixa: vira mult 1
+        mult = 1
+    elif op['coarse'] == 0:
+        mult = 0             # 0.5x
+    else:
+        mult = _clamp(op['coarse'], 1, 15)
+    det = op['detune'] - 7   # -7..+7
+    if op['fine'] >= 75:
+        det += 1
+    elif op['fine'] <= 25 and op['coarse'] > 0:
+        det -= 0             # fine baixo não desafina p/ baixo
+    det = _clamp(det, -3, 3)
+    dt = det if det >= 0 else 4 - det  # sinal+magnitude OPN
+    return (dt, mult, tl, ar, dr, d2r, sl, rr)
+
+
+def dx7_para_ym(voice):
+    """Reduz 6 ops DX7 p/ 4 ops YM2612.
+
+    Decisão (documentada): carriers do algoritmo com maior nível
+    entram primeiro (até 3); o restante das vagas vai p/ os
+    moduladores de maior nível (índice de modulação). O algoritmo
+    YM2612 é o mais próximo do nº de carriers mantidos:
+    1 carrier -> alg 0 (cadeia), 2 -> alg 4 (dois pares),
+    3 -> alg 6 (par + 2 carriers), 4 -> alg 7 (aditivo).
+    Feedback DX7 (0-7) vai direto. Não é idêntico: envelope de
+    4 estágios vira AR/DR/D2R/SL/RR aproximado, LFO/pitch EG/
+    level scaling do DX7 não têm equivalente e são descartados."""
+    ops = voice['ops']
+    carriers = _DX7_CARRIERS.get(voice['alg'], (1, 3))
+    cand_car = sorted((i for i in carriers if ops[i - 1]['out'] > 0),
+                      key=lambda i: -ops[i - 1]['out'])
+    cand_mod = sorted((i for i in range(1, 7)
+                       if i not in carriers
+                       and ops[i - 1]['out'] > 0),
+                      key=lambda i: -ops[i - 1]['out'])
+    sel_car = cand_car[:3]
+    sel_mod = cand_mod[:4 - len(sel_car)]
+    if len(sel_car) + len(sel_mod) < 4:  # completa com o resto
+        resto = [i for i in cand_car[3:] + cand_mod[len(sel_mod):]
+                 if i not in sel_car + sel_mod]
+        for i in resto:
+            if len(sel_car) + len(sel_mod) >= 4:
+                break
+            (sel_car if i in carriers else sel_mod).append(i)
+    while len(sel_car) + len(sel_mod) < 4:  # voz quase vazia
+        sel_mod.append(6)
+    tl_ref = max((ops[i - 1]['out'] for i in sel_car), default=99)
+    # ordem YM: moduladores primeiro, carriers por último,
+    # conforme o algoritmo alvo
+    n_car = len(sel_car)
+    if n_car <= 1:
+        alg = 0
+        ordem = [(i, False) for i in sel_mod[:3]] \
+            + [(sel_car[0] if sel_car else 1, True)]
+    elif n_car == 2:
+        alg = 4
+        mods = (sel_mod + [6, 6])[:2]
+        ordem = [(mods[0], False), (sel_car[0], True),
+                 (mods[1], False), (sel_car[1], True)]
+    elif n_car == 3:
+        alg = 6
+        mod = sel_mod[0] if sel_mod else 6
+        ordem = [(mod, False)] + [(i, True) for i in sel_car[:3]]
+    else:
+        alg = 7
+        ordem = [(i, True) for i in sel_car[:4]]
+    ym_ops = [_dx7_env(ops[i - 1], car, tl_ref) for i, car in ordem]
+    nota = ('DX7 alg %d -> YM alg %d; ops mantidos %s '
+            '(carriers %s); tradução 6->4 ops, não idêntico'
+            % (voice['alg'], alg,
+               ','.join(str(i) for i, _ in ordem),
+               ','.join(str(i) for i in sel_car)))
+    return (alg, _clamp(voice['fb'], 0, 7), ym_ops), nota
+
+
+# ------------------------------------------------------------------
+# Instrumentos ripados Mega Drive / FM 4 ops
+# ------------------------------------------------------------------
+
+def _op(dt, mult, tl, ar, dr, d2r, sl, rr, rs=0, ssg=0, am=0):
+    return (_clamp(dt, 0, 7), _clamp(mult, 0, 15),
+            _clamp(tl, 0, 127), _clamp(ar, 0, 31),
+            _clamp(dr, 0, 31), _clamp(d2r, 0, 31),
+            _clamp(sl, 0, 15), _clamp(rr, 0, 15),
+            _clamp(rs, 0, 3), _clamp(ssg, 0, 15), _clamp(am, 0, 1))
+
+
+def _ler_fui(data, nome_arquivo):
+    if data[:4] != b'FINS' or len(data) < 8:
+        raise PatchError('.fui sem magic FINS')
+    ver, tipo = struct.unpack_from('<HH', data, 4)
+    if tipo not in (1, 33):  # FM OPN / OPM
+        raise PatchError('.fui tipo %d não é FM (OPN/OPM)' % tipo)
+    pos = 8
+    nome = os.path.splitext(nome_arquivo)[0]
+    fm = None
+    while pos + 4 <= len(data):
+        code = data[pos:pos + 2]
+        tam = struct.unpack_from('<H', data, pos + 2)[0]
+        corpo = data[pos + 4:pos + 4 + tam]
+        if code == b'NA':
+            nome = corpo.split(b'\0')[0].decode('utf-8', 'replace') \
+                or nome
+        elif code == b'FM':
+            fm = corpo
+        elif code == b'EN':
+            break
+        pos += 4 + tam
+    if not fm or len(fm) < 4 + 32:
+        raise PatchError('.fui sem dados FM completos')
+    alg = (fm[1] >> 4) & 7
+    fb = fm[1] & 7
+    ops = [None] * 4
+    for k, idx in enumerate((0, 2, 1, 3)):  # ordem interna 1/3/2/4
+        o = fm[4 + k * 8:4 + (k + 1) * 8]
+        ops[idx] = _op(dt=(o[0] >> 4) & 7, mult=o[0] & 15,
+                       tl=o[1] & 127, ar=o[2] & 31, dr=o[3] & 31,
+                       d2r=o[4] & 31, sl=(o[5] >> 4) & 15,
+                       rr=o[5] & 15, rs=(o[2] >> 6) & 3,
+                       ssg=o[6] & 15, am=(o[3] >> 7) & 1)
+    return [dict(nome=nome, patch=(alg, fb, ops),
+                 nota='Furnace .fui v%d tipo %d' % (ver, tipo))]
+
+
+def _ler_opm(data, nome_arquivo):
+    texto = data.decode('latin-1')
+    patches = []
+    atual = None
+    ordem = {'M1': 0, 'C1': 1, 'M2': 2, 'C2': 3}
+    for linha in texto.splitlines():
+        linha = linha.strip()
+        if linha.startswith('@:'):
+            resto = linha[2:].strip().split(None, 1)
+            atual = dict(nome=(resto[1].strip() if len(resto) > 1
+                               else 'OPM %s' % resto[0]),
+                         alg=0, fb=0, ops=[None] * 4)
+            patches.append(atual)
+        elif atual is not None and linha.startswith('CH:'):
+            v = [int(x) for x in linha[3:].split()]
+            if len(v) >= 3:
+                atual['fb'] = _clamp(v[1], 0, 7)
+                atual['alg'] = _clamp(v[2], 0, 7)
+        elif atual is not None and linha[:2] in ordem \
+                and linha[2:3] == ':':
+            v = [int(x) for x in linha[3:].split()]
+            if len(v) < 11:
+                continue
+            ar, d1r, d2r, rr, d1l, tl, ks, mul, dt1, dt2, am = v[:11]
+            # DT2 (grosso, só OPM) vira salto de mult quando != 0
+            if dt2:
+                mul = _clamp(mul * (1, 2, 3, 4)[_clamp(dt2, 0, 3)],
+                             0, 15)
+            atual['ops'][ordem[linha[:2]]] = _op(
+                dt=dt1, mult=mul, tl=tl, ar=ar, dr=d1r,
+                d2r=_clamp(d2r * 2, 0, 31), sl=d1l, rr=rr,
+                rs=ks, am=am)
+    out = []
+    for p in patches:
+        if all(p['ops']):
+            out.append(dict(nome=p['nome'],
+                            patch=(p['alg'], p['fb'], p['ops']),
+                            nota='OPM/YM2151 (DT2 aproximado)'))
+    if not out:
+        raise PatchError('nenhum patch completo no .opm')
+    return out
+
+
+def _ler_tfi(data, nome_arquivo):
+    if len(data) < 42:
+        raise PatchError('.tfi menor que 42 bytes')
+    alg, fb = data[0] & 7, data[1] & 7
+    crus = []
+    for k in range(4):
+        o = data[2 + k * 10:2 + (k + 1) * 10]
+        mul, dt, tl, rs, ar, dr, d2r, rr, sl, ssg = o
+        crus.append(_op(dt, mul, tl, ar, dr, d2r, sl, rr,
+                        rs=rs, ssg=ssg))
+    ops = [crus[0], crus[2], crus[1], crus[3]]  # arquivo: 1/3/2/4
+    nome = os.path.splitext(nome_arquivo)[0]
+    return [dict(nome=nome, patch=(alg, fb, ops),
+                 nota='TFM .tfi (42 bytes)')]
+
+
+def _ler_dmp(data, nome_arquivo):
+    if len(data) < 3:
+        raise PatchError('.dmp curto demais')
+    ver = data[0]
+    if ver in (8, 9):
+        modo = data[1]
+        pos = 3
+    elif ver == 11:
+        sistema, modo = data[1], data[2]
+        if sistema & 0x0F != 2:
+            raise PatchError('.dmp sistema %d não é Genesis'
+                             % sistema)
+        pos = 3
+    else:
+        raise PatchError('.dmp versão %d não suportada '
+                         '(8/9/11 Genesis FM)' % ver)
+    if modo != 1:
+        raise PatchError('.dmp não é instrumento FM')
+    if len(data) < pos + 4 + 44:
+        raise PatchError('.dmp FM truncado')
+    _fms, fb, alg, _ams = data[pos:pos + 4]
+    pos += 4
+    crus = []
+    for k in range(4):
+        o = data[pos + k * 11:pos + (k + 1) * 11]
+        mul, tl, ar, dr, sl, rr, am, rs, dt, d2r, ssg = o
+        crus.append(_op(dt, mul, tl, ar, dr, d2r, sl, rr,
+                        rs=rs, ssg=ssg, am=am))
+    ops = [crus[0], crus[2], crus[1], crus[3]]  # arquivo: 1/3/2/4
+    nome = os.path.splitext(nome_arquivo)[0]
+    return [dict(nome=nome,
+                 patch=(_clamp(alg, 0, 7), _clamp(fb, 0, 7), ops),
+                 nota='DefleMask .dmp v%d Genesis' % ver)]
+
+
+_LEITORES = {'.fui': _ler_fui, '.opm': _ler_opm,
+             '.tfi': _ler_tfi, '.dmp': _ler_dmp}
+EXTENSOES_PATCH = ('.syx', '.fui', '.opm', '.tfi', '.dmp')
+
+
+def carregar_patches(caminho):
+    """Arquivo de patch -> lista [{nome, patch, nota, origem}]."""
+    ext = os.path.splitext(caminho)[1].lower()
+    with open(caminho, 'rb') as f:
+        data = f.read()
+    nome_arquivo = os.path.basename(caminho)
+    if ext == '.syx':
+        out = []
+        for v in _dx7_voices(data):
+            patch, nota = dx7_para_ym(v)
+            out.append(dict(nome=v['nome'], patch=patch, nota=nota))
+    elif ext in _LEITORES:
+        out = _LEITORES[ext](data, nome_arquivo)
+    else:
+        raise PatchError('extensão de patch não suportada: %s '
+                         '(use %s)' % (ext, '/'.join(
+                             EXTENSOES_PATCH)))
+    for p in out:
+        p['origem'] = nome_arquivo
+    return out
+
+
+def escolher_patch(caminho, seletor=None):
+    """Um patch do arquivo: por nome (sem caixa) ou número 1..N.
+    Sem seletor: o primeiro; banco com vários exige seletor ou
+    usa o primeiro e avisa na nota."""
+    patches = carregar_patches(caminho)
+    if seletor is None:
+        p = patches[0]
+        if len(patches) > 1:
+            p = dict(p)
+            p['nota'] += ('; banco com %d patches, usado o 1º '
+                          '(%s) — selecione com :nome ou :número'
+                          % (len(patches), p['nome']))
+        return p
+    if seletor.isdigit():
+        idx = int(seletor) - 1
+        if not 0 <= idx < len(patches):
+            raise PatchError('patch nº %s fora do banco '
+                             '(1..%d) em %s'
+                             % (seletor, len(patches), caminho))
+        return patches[idx]
+    alvo = ' '.join(seletor.split()).lower()
+    for p in patches:
+        if p['nome'].strip().lower() == alvo:
+            return p
+    for p in patches:
+        if alvo in p['nome'].strip().lower():
+            return p
+    raise PatchError('patch "%s" não encontrado em %s (tem: %s)'
+                     % (seletor, caminho,
+                        ', '.join(p['nome'] for p in patches[:12])))
+
+
+def parse_espec(espec):
+    """'arquivo.syx:E.PIANO 1' / 'arquivo.syx:7' / 'arquivo.tfi'
+    -> (caminho, seletor|None). O separador é o último ':' que não
+    seja drive do Windows (C:\\...)."""
+    if os.path.exists(espec):
+        return espec, None
+    if ':' in espec:
+        caminho, seletor = espec.rsplit(':', 1)
+        if os.path.exists(caminho) and seletor:
+            return caminho, seletor
+    return espec, None
+
+
+PATCHES_CUSTOM = {}
+PATCH_POR_FUNCAO = {}
+PATCH_POR_FAMILIA = {}
+FUNCOES_PATCH = ('melodia', 'contramelodia', 'harmonia', 'baixo',
+                 'ritmica', 'arpejo')
+
+
+def _familia_efetiva(funcao, familia):
+    if funcao in PATCH_POR_FUNCAO:
+        return PATCH_POR_FUNCAO[funcao]
+    return PATCH_POR_FAMILIA.get(familia, familia)
+
+
+def aplicar_patches(especs_patch=(), especs_familia=(),
+                    pasta=None):
+    """Registra patches personalizados e devolve a lista p/ a
+    auditoria. --patch aplica a melodia; --patch-familia
+    familia=arquivo[:seletor] (ou funcao=...) troca uma familia/
+    funcao; --patches pasta carrega arquivos nomeados pela
+    familia/funcao (ex.: piano.syx, melodia.tfi, baixo.opm)."""
+    pedidos = []
+    for espec in especs_patch or ():
+        pedidos.append(('funcao', 'melodia', espec))
+    for espec in especs_familia or ():
+        if '=' not in espec:
+            raise ErroUso('--patch-familia espera '
+                          'familia=arquivo[:seletor], ex.: '
+                          'piano=banco.syx:E.PIANO 1 (recebido: %s)'
+                          % espec)
+        alvo, resto = espec.split('=', 1)
+        alvo = alvo.strip().lower()
+        if alvo in FUNCOES_PATCH:
+            pedidos.append(('funcao', alvo, resto))
+        elif alvo in PATCHES and alvo not in PATCHES_CUSTOM:
+            pedidos.append(('familia', alvo, resto))
+        else:
+            raise ErroUso('alvo de patch desconhecido: %s '
+                          '(funções: %s; famílias: %s)'
+                          % (alvo, ', '.join(FUNCOES_PATCH),
+                             ', '.join(sorted(
+                                 k for k in PATCHES
+                                 if k not in PATCHES_CUSTOM))))
+    if pasta:
+        if not os.path.isdir(pasta):
+            raise ErroUso('--patches: pasta não encontrada: %s'
+                          % pasta)
+        for nome in sorted(os.listdir(pasta)):
+            base, ext = os.path.splitext(nome)
+            if ext.lower() not in EXTENSOES_PATCH:
+                continue
+            alvo = base.strip().lower()
+            caminho = os.path.join(pasta, nome)
+            if alvo in FUNCOES_PATCH:
+                pedidos.append(('funcao', alvo, caminho))
+            elif alvo in PATCHES and alvo not in PATCHES_CUSTOM:
+                pedidos.append(('familia', alvo, caminho))
+    auditoria_patches = []
+    for tipo, alvo, espec in pedidos:
+        caminho, seletor = parse_espec(espec)
+        if not os.path.exists(caminho):
+            raise ErroUso('arquivo de patch não encontrado: %s'
+                          % caminho)
+        try:
+            p = escolher_patch(caminho, seletor)
+        except PatchError as e:
+            raise ErroUso(str(e))
+        chave = 'custom:%s:%s' % (alvo, p['nome'])
+        PATCHES[chave] = p['patch']
+        PATCHES_CUSTOM[chave] = p
+        if tipo == 'funcao':
+            PATCH_POR_FUNCAO[alvo] = chave
+        else:
+            PATCH_POR_FAMILIA[alvo] = chave
+        auditoria_patches.append(dict(
+            alvo_tipo=tipo, alvo=alvo, nome=p['nome'],
+            origem=p['origem'], nota=p['nota'],
+            algoritmo_ym=p['patch'][0], feedback=p['patch'][1]))
+    return auditoria_patches
+
+
+
+# ---------------------------------------------------------------------
+# 2c. .mod (ProTracker) + tradutor sample -> instrumento.
+# Tracker nao tem instrumento GM, tem SAMPLES: o tradutor analisa
+# cada sample (nome, duracao, loop, envelope, espectro) e decide,
+# com registro na auditoria: percussivo/one-shot -> PCM DualPCM
+# (sample de verdade a 13.750 Hz); melodic sustentado com loop ->
+# patch FM 4-op aproximado por analise espectral (imita o carater,
+# nao e clonagem); quadrada simples -> PSG. --mod-sample
+# pcm|fm|auto forca o caminho. Fonte de desenvolvimento:
+# mid2md_mod.py (embutido aqui p/ o arquivo unico/zipapp).
+# ---------------------------------------------------------------------
+
+SR_BASE_MOD = 8287.0      # taxa do sample na nota C-2 (period 428)
+SR_PCM_MOD = 13750        # taxa de cada canal PCM do DualPCM
+PPQ_MOD = 480             # 1 linha do tracker = semicolcheia = 120 ticks
+
+# assinaturas conhecidas -> canais (M.K. 4ch e variantes 6/8ch)
+ASSINATURAS_MOD = {
+    b'M.K.': 4, b'M!K!': 4, b'FLT4': 4, b'4CHN': 4,
+    b'6CHN': 6, b'8CHN': 8, b'FLT8': 8, b'CD81': 8, b'OKTA': 8,
+    b'16CN': 16, b'32CN': 32,
+}
+
+# dicas de nome de sample (a cena nomeia sample; nome é evidência)
+DICAS_BATERIA_MOD = [
+    ('kick', ('kick', 'bassdrum', 'bass drum', 'bd_', 'bd ', 'bumbo')),
+    ('snare', ('snare', 'caixa', 'sd_', 'clap', 'palma')),
+    ('hat_fechado', ('hihat', 'hi-hat', 'hat', 'chimbal', 'hh_')),
+    ('crash', ('crash', 'cymbal', 'prato')),
+    ('tom', ('tom', 'conga', 'bongo')),
+    ('ride', ('ride',)),
+]
+DICAS_FAMILIA_MOD = [
+    ('baixo_synth', ('bass', 'baixo', 'sub')),
+    ('pad', ('pad', 'string', 'corda', 'choir', 'coro', 'choir')),
+    ('piano', ('piano', 'keys')),
+    ('orgao_hammond', ('organ', 'orgao', 'órgão')),
+    ('lead', ('lead', 'solo', 'synth', 'square', 'saw')),
+    ('sino', ('bell', 'sino', 'glock')),
+    ('harpa', ('harp', 'arpeggio', 'arp')),
+]
+# tipo de bateria -> nota GM (p/ reusar a alocação de bateria)
+GM_POR_TIPO_MOD = {'kick': 36, 'snare': 38, 'hat_fechado': 42,
+                   'hat_aberto': 46, 'crash': 49, 'tom': 47,
+                   'ride': 51, 'perc': 56, 'perc_noise': 54}
+
+
+def _periodo_para_midi(periodo, finetune=0):
+    """Period ProTracker -> nota MIDI. C-2 (428) = MIDI 48, a
+    convenção dos conversores tracker->MIDI; finetune em 1/8 de
+    semitom desloca a afinação, não a nota escrita."""
+    if periodo <= 0:
+        return None
+    return int(round(48 + 12 * math.log2(428.0 / periodo)))
+
+
+def _fft_magnitudes_mod(amostras):
+    n = 1
+    while n < len(amostras):
+        n *= 2
+    a = [complex(amostras[i], 0.0) if i < len(amostras) else 0j
+         for i in range(n)]
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j |= bit
+        if i < j:
+            a[i], a[j] = a[j], a[i]
+    tam = 2
+    while tam <= n:
+        ang = -2 * math.pi / tam
+        wlen = complex(math.cos(ang), math.sin(ang))
+        for i in range(0, n, tam):
+            w = 1 + 0j
+            for k in range(tam // 2):
+                u = a[i + k]
+                v = a[i + k + tam // 2] * w
+                a[i + k] = u + v
+                a[i + k + tam // 2] = u - v
+                w *= wlen
+        tam *= 2
+    return [abs(x) for x in a[:n // 2 + 1]]
+
+
+def _analisar_sample(s):
+    """Mede o sample: envelope, loop, espectro, ruído x tom.
+
+    Devolve dict de evidências p/ o tradutor decidir e p/ a
+    auditoria mostrar o porquê."""
+    dados = s['dados']              # bytes assinados 8-bit
+    n = len(dados)
+    if n == 0:
+        return dict(vazio=True)
+    xs = [b / 128.0 for b in dados]
+    dur = n / SR_BASE_MOD
+    pico = max(abs(x) for x in xs) or 1e-9
+    rms = math.sqrt(sum(x * x for x in xs) / n)
+    # envelope em 16 janelas (RMS normalizado pelo pico de janela)
+    janelas = []
+    for i in range(16):
+        ini = int(i * n / 16)
+        fim = max(ini + 1, int((i + 1) * n / 16))
+        seg = xs[ini:fim]
+        janelas.append(math.sqrt(sum(x * x for x in seg) / len(seg)))
+    jmax = max(janelas) or 1e-9
+    env = [round(j / jmax, 3) for j in janelas]
+    ataque_janela = env.index(max(env))
+    sustain = sum(env[-4:]) / 4.0
+    decaimento = sustain  # baixo = percussivo/pluck; alto = sustentado
+    # cruzamentos por zero: ruído e onda aguda cruzam muito
+    cruz = sum(1 for i in range(1, n) if (xs[i - 1] < 0) != (xs[i] < 0))
+    taxa_cruz = cruz / max(1, n)
+    # espectro do trecho mais forte (até 4096 amostras, Hann)
+    ini = int(ataque_janela * n / 16)
+    trecho = xs[ini:ini + 4096]
+    if len(trecho) < 1024 and s['loop_len'] > 2:
+        # loop curto sustentado: repete o loop p/ medir o espectro
+        loop_xs = xs[s['loop_inicio']:
+                     s['loop_inicio'] + s['loop_len']] or xs
+        trecho = (loop_xs * (4096 // max(1, len(loop_xs)) + 1))[:4096]
+    if len(trecho) >= 64:
+        janela = [x * (0.5 - 0.5 * math.cos(
+            2 * math.pi * i / max(1, len(trecho) - 1)))
+            for i, x in enumerate(trecho)]
+        mags = _fft_magnitudes_mod(janela)
+        total = sum(mags) or 1e-9
+        centroide = sum(i * m for i, m in enumerate(mags)) / total
+        centroide_hz = centroide * SR_BASE_MOD / (2 * (len(mags) - 1))
+        # planicidade espectral: ruído ~1, tom puro ~0
+        geo = math.exp(sum(math.log(m + 1e-12) for m in mags)
+                       / len(mags))
+        planicidade = geo / (total / len(mags))
+        # fundamental: maior pico abaixo de 1/4 do espectro
+        limite = max(2, len(mags) // 4)
+        pico_idx = max(range(1, limite), key=lambda i: mags[i])
+        f0_hz = pico_idx * SR_BASE_MOD / (2 * (len(mags) - 1))
+        # harmônicos relativos à fundamental (2x,3x,4x,5x)
+        harmonicos = []
+        for mult in (2, 3, 4, 5):
+            idx = pico_idx * mult
+            harmonicos.append(round(
+                mags[idx] / mags[pico_idx], 3)
+                if idx < len(mags) and mags[pico_idx] else 0.0)
+        energia_f0 = mags[pico_idx] / total
+    else:
+        centroide_hz, planicidade, f0_hz = 0.0, 1.0, 0.0
+        harmonicos, energia_f0 = [0, 0, 0, 0], 0.0
+    nome = s['nome'].lower()
+    tipo_bateria = None
+    for tipo, palavras in DICAS_BATERIA_MOD:
+        if any(p in nome for p in palavras):
+            tipo_bateria = tipo
+            break
+    familia_dica = None
+    for fam, palavras in DICAS_FAMILIA_MOD:
+        if any(p in nome for p in palavras):
+            familia_dica = fam
+            break
+    loop = s['loop_len'] > 2
+    percussivo = (not loop and dur < 0.6 and decaimento < 0.35)
+    ruidoso = planicidade > 0.25 or energia_f0 < 0.08
+    # onda quadrada: harmônicos ímpares dominam os pares
+    quadrada = (len(harmonicos) >= 3 and harmonicos[1] > 0.15
+                and harmonicos[0] < harmonicos[1] * 0.6)
+    return dict(
+        vazio=False, duracao_seg=round(dur, 3), loop=loop,
+        loop_inicio=s['loop_inicio'], loop_len=s['loop_len'],
+        pico=round(pico, 3), rms=round(rms, 3), envelope=env,
+        ataque_janela=ataque_janela, sustain_rel=round(sustain, 3),
+        taxa_cruzamento_zero=round(taxa_cruz, 3),
+        centroide_hz=round(centroide_hz), planicidade=round(
+            planicidade, 3),
+        f0_hz=round(f0_hz, 1), harmonicos=harmonicos,
+        energia_fundamental=round(energia_f0, 3),
+        tipo_bateria_nome=tipo_bateria, familia_dica=familia_dica,
+        percussivo=percussivo, ruidoso=ruidoso, quadrada=quadrada)
+
+
+def _patch_fm_do_sample(an, familia_dica=None):
+    """Patch FM 4-op aproximado a partir da análise espectral.
+
+    Algoritmo 4 (dois pares modulador->carrier) p/ caráter geral;
+    7 (aditivo) p/ onda quase senoidal/quadrada com harmônicos
+    medidos; 5 (três carriers) p/ pad/cordas sustentado. Envelope
+    do sample vira AR/DR/SL/RR; loop = sustain alto. Imita o
+    caráter — sample com formante/ruído não vira clone."""
+    harm = an.get('harmonicos') or [0, 0, 0, 0]
+    brilho = min(1.0, (an.get('centroide_hz', 800) or 800) / 3500.0)
+    sust = an.get('sustain_rel', 0.5)
+    ataque = an.get('ataque_janela', 0)
+    ar = 31 if ataque == 0 else max(18, 31 - ataque * 4)
+    if an.get('loop'):
+        dr, sl, d2r = 6, 0, 0
+    elif sust < 0.15:
+        dr, sl, d2r = 17, 7, 10      # pluck/percussivo melódico
+    elif sust < 0.4:
+        dr, sl, d2r = 12, 4, 6
+    else:
+        dr, sl, d2r = 8, 1, 2
+    rr = 7
+    # TL do modulador: harmônico forte/brilho alto = TL menor
+    tl_mod = int(round(30 - 20 * max(brilho, min(1.0, harm[0] * 1.6))))
+    tl_mod = max(8, min(38, tl_mod))
+    mult_mod = 2 if harm[0] >= harm[1] else 3
+    if an.get('quadrada') or familia_dica == 'lead' and brilho < 0.35:
+        # aditivo: carriers nos harmônicos medidos 1/2/3/5
+        def tl_h(rel):
+            return max(6, min(60, int(round(
+                10 - 18 * math.log10(max(rel, 0.01))))))
+        ops = [(1, 1, 8, ar, dr, d2r, sl, rr),
+               (1, 2, tl_h(harm[0]), ar, dr, d2r, sl, rr),
+               (1, 3, tl_h(harm[1]), ar, dr, d2r, sl, rr),
+               (1, 5, tl_h(harm[3]), ar, dr, d2r, sl, rr)]
+        return (7, 0, ops)
+    if familia_dica in ('pad', 'cordas_ensemble') or sust > 0.75:
+        ops = [(1, 1, tl_mod + 6, min(ar, 20), 6, 0, 0, rr),
+               (1, 1, 20, min(ar, 20), 6, 0, 0, rr),
+               (5, 2, 28, min(ar, 18), 6, 0, 0, rr),
+               (5, 1, 24, min(ar, 18), 6, 0, 0, rr)]
+        return (5, 1, ops)
+    fb = 4 if brilho > 0.6 else 2
+    ops = [(1, 1, tl_mod, ar, dr, d2r, sl, rr),
+           (1, 1, 6, ar, dr, d2r, sl, rr),
+           (1, mult_mod, min(45, tl_mod + 10), ar,
+            min(20, dr + 2), d2r, sl, rr),
+           (1, 1, 11, ar, dr, d2r, sl, rr)]
+    return (4, fb, ops)
+
+
+def _reamostrar_pcm(s, max_seg=1.2):
+    """Sample .mod (8-bit assinado @8287 na nota base) -> unsigned
+    8-bit @13.750 Hz p/ o PCM do DualPCM, com fade de saída e
+    teto de duração (sample longo truncado é declarado)."""
+    dados = s['dados']
+    n = len(dados)
+    max_n = int(SR_BASE_MOD * max_seg)
+    truncado = n > max_n
+    if truncado:
+        dados = dados[:max_n]
+        n = max_n
+    # loop curto de percussão não faz sentido no PCM: toca uma vez
+    saida_n = max(1, int(n * SR_PCM_MOD / SR_BASE_MOD))
+    out = bytearray()
+    pico = max((abs(b) for b in dados), default=1) or 1
+    ganho = 120.0 / pico
+    for i in range(saida_n):
+        pos = i * SR_BASE_MOD / SR_PCM_MOD
+        i0 = int(pos)
+        i1 = min(n - 1, i0 + 1)
+        frac = pos - i0
+        v = dados[i0] * (1 - frac) + dados[i1] * frac
+        # fade nos últimos 5% p/ não clicar
+        if i > saida_n * 0.95:
+            v *= (saida_n - i) / max(1, saida_n * 0.05)
+        out.append(max(0, min(255, round(128 + v * ganho))))
+    return bytes(out), truncado
+
+
+def _decidir_sample(s, an, modo='auto'):
+    """Tradutor: devolve (decisao, motivo). decisao em
+    'pcm' (sample de verdade), 'fm' (patch aproximado), 'psg'
+    (quadrada), 'bateria_pcm' (percussão no PCM/noise)."""
+    if an.get('vazio'):
+        return 'fm', 'sample vazio: patch FM genérico, sem notas'
+    if modo == 'pcm':
+        if an['tipo_bateria_nome'] or (an['percussivo']
+                                       and an['ruidoso']):
+            return 'bateria_pcm', '--mod-sample pcm forçado'
+        return 'pcm', '--mod-sample pcm forçado (sample melódico '\
+                      'toca no PCM, orçamento de 2 canais)'
+    if modo == 'fm':
+        if an['tipo_bateria_nome'] or (an['percussivo']
+                                       and an['ruidoso']):
+            return 'bateria_pcm', ('--mod-sample fm, mas percussão '\
+                                   'continua na bateria PCM/noise')
+        return 'fm', '--mod-sample fm forçado'
+    # auto
+    if an['tipo_bateria_nome']:
+        return 'bateria_pcm', ('nome indica bateria (%s)'
+                               % an['tipo_bateria_nome'])
+    if an['percussivo'] and an['ruidoso']:
+        return 'bateria_pcm', ('curto (%.2fs), decaimento rápido e '\
+                               'ruidoso: percussão' % an['duracao_seg'])
+    if an['percussivo'] and an['duracao_seg'] < 0.18:
+        return 'bateria_pcm', ('one-shot curtíssimo (%.2fs) sem '\
+                               'loop: percussão' % an['duracao_seg'])
+    if an['quadrada'] and an['loop'] and \
+            (an['familia_dica'] in ('baixo_synth', 'lead')
+             or an['centroide_hz'] < 1600):
+        return 'psg', ('onda quadrada em loop (harmônicos ímpares): '\
+                       'PSG quadrado é a tradução natural')
+    if an['loop']:
+        return 'fm', ('melódico sustentado com loop: patch FM '\
+                      'aproximado por análise espectral')
+    if an['duracao_seg'] < 0.4 and not an['ruidoso']:
+        return 'pcm', ('one-shot melódico curto (%.2fs): sample de '\
+                       'verdade no PCM preserva o ataque'
+                       % an['duracao_seg'])
+    return 'fm', ('sample longo sem loop (%.2fs): FM aproximado '\
+                  '(PCM inteiro estouraria orçamento/memória)'
+                  % an['duracao_seg'])
+
+
+def parse_mod(path, modo_sample='auto'):
+    """Lê .mod ProTracker e devolve (midi_dict, info_mod).
+
+    midi_dict tem o mesmo formato de parse_midi (notes com
+    channel/pitch/velocity/start_tick/end_tick/program/...), p/
+    reusar classificação de função, alocador e julgamento. Cada
+    (canal tracker, sample) vira um canal sintético; bateria vai
+    p/ o canal 9 com nota GM do tipo. info_mod traz samples,
+    decisões do tradutor, efeitos cobertos/ignorados e patches FM
+    gerados (chave 'mod:<n>') p/ registrar em PATCHES."""
+    data = open(path, 'rb').read()
+    if len(data) < 1084:
+        raise ValueError('arquivo .mod curto demais (%d bytes)'
+                         % len(data))
+    titulo = data[:20].split(b'\0')[0].decode('latin-1').strip()
+    assinatura = data[1080:1084]
+    if assinatura in ASSINATURAS_MOD:
+        n_canais = ASSINATURAS_MOD[assinatura]
+        n_samples = 31
+    elif assinatura[:2].isdigit() and assinatura[2:] == b'CH':
+        n_canais = int(assinatura[:2])
+        n_samples = 31
+    else:
+        # .mod antigo de 15 samples (sem assinatura): 4 canais
+        n_canais, n_samples = 4, 15
+        assinatura = b'(15 samples)'
+    samples = []
+    pos = 20
+    for i in range(n_samples):
+        nome = data[pos:pos + 22].split(b'\0')[0].decode(
+            'latin-1').strip()
+        comprimento = struct.unpack('>H', data[pos + 22:pos + 24])[0] * 2
+        finetune = data[pos + 24] & 0x0F
+        if finetune >= 8:
+            finetune -= 16
+        volume = min(64, data[pos + 25])
+        loop_inicio = struct.unpack('>H', data[pos + 26:pos + 28])[0] * 2
+        loop_len = struct.unpack('>H', data[pos + 28:pos + 30])[0] * 2
+        samples.append(dict(indice=i + 1, nome=nome,
+                            comprimento=comprimento,
+                            finetune=finetune, volume=volume,
+                            loop_inicio=loop_inicio,
+                            loop_len=loop_len, dados=b''))
+        pos += 30
+    if n_samples == 31:
+        song_len = data[950]
+        restart = data[951]
+        ordens = list(data[952:952 + 128])
+        pos = 1084
+    else:
+        song_len = data[470]
+        restart = data[471]
+        ordens = list(data[472:472 + 128])
+        pos = 600
+    ordens = ordens[:song_len]
+    n_patterns = (max(ordens) + 1) if ordens else 0
+    # FLT8 guarda patterns de 4 canais em pares; tratamos como 8ch
+    # padrão (patterns de 64 linhas x canais), limitação declarada.
+    tam_pattern = 64 * n_canais * 4
+    patterns = []
+    for p in range(n_patterns):
+        ini = pos + p * tam_pattern
+        patterns.append(data[ini:ini + tam_pattern])
+    pos += n_patterns * tam_pattern
+    for s in samples:
+        n = s['comprimento']
+        bruto = data[pos:pos + n]
+        pos += n
+        # 8-bit assinado; primeiros 2 bytes costumam ser zerados
+        s['dados'] = [b - 256 if b >= 128 else b for b in bruto]
+        if len(s['dados']) < n:
+            s['dados'] += [0] * (n - len(s['dados']))
+
+    # --- tradutor sample -> instrumento (decisão por sample)
+    decisoes = []
+    patches_mod = {}
+    samples_pcm = []      # lista p/ montar_linhas (ajustes)
+    for s in samples:
+        if s['comprimento'] == 0:
+            continue
+        an = _analisar_sample(s)
+        decisao, motivo = _decidir_sample(s, an, modo_sample)
+        s['analise'] = an
+        s['decisao'] = decisao
+        entrada = dict(sample=s['indice'], nome=s['nome'],
+                       decisao=decisao, motivo=motivo,
+                       analise={k: an[k] for k in (
+                           'duracao_seg', 'loop', 'sustain_rel',
+                           'centroide_hz', 'planicidade', 'f0_hz',
+                           'harmonicos', 'percussivo', 'ruidoso',
+                           'quadrada', 'tipo_bateria_nome',
+                           'familia_dica') if k in an})
+        if decisao in ('pcm', 'bateria_pcm'):
+            u8, truncado = _reamostrar_pcm(s)
+            s['pcm_idx'] = len(samples_pcm)
+            samples_pcm.append(dict(
+                nome='MOD %d %s' % (s['indice'], s['nome'] or 'sample'),
+                u8=u8, truncado=truncado,
+                nota_base=48))
+            entrada['pcm_bytes'] = len(u8)
+            entrada['pcm_truncado'] = truncado
+        if decisao in ('fm', 'psg'):
+            chave = 'mod:%d' % s['indice']
+            patches_mod[chave] = dict(
+                patch=_patch_fm_do_sample(an, an.get('familia_dica')),
+                nome='MOD %s' % (s['nome'] or 'sample %d'
+                                 % s['indice']),
+                origem='sample .mod %d (%s)' % (s['indice'],
+                                                s['nome']),
+                nota=motivo)
+            s['familia_mod'] = chave
+            entrada['patch_fm'] = chave
+        decisoes.append(entrada)
+
+    # --- patterns -> notas (efeitos que afetam nota/volume/tempo)
+    notas = []
+    efeitos_vistos = Counter()
+    efeitos_ignorados = Counter()
+    speed, tempo = 6, 125
+    bpm_eventos = [(0, 6 * tempo / speed)]
+    # canal sintético por (canal tracker, sample); bateria = 9
+    canal_sintetico = {}
+    nomes_canal = {}
+    proximo_canal = 0
+
+    def canal_de(canal_tracker, sample_idx, eh_bateria):
+        nonlocal proximo_canal
+        if eh_bateria:
+            return 9
+        chave = (canal_tracker, sample_idx)
+        if chave not in canal_sintetico:
+            if proximo_canal == 9:
+                proximo_canal += 1
+            if proximo_canal > 15:
+                # sem canal sintético livre: junta no canal tracker
+                canal_sintetico[chave] = canal_tracker % 16
+                if canal_sintetico[chave] == 9:
+                    canal_sintetico[chave] = 8
+            else:
+                canal_sintetico[chave] = proximo_canal
+                proximo_canal += 1
+            s = samples[sample_idx - 1] if sample_idx else None
+            nomes_canal[canal_sintetico[chave]] = (
+                (s['nome'] if s else '') or
+                'tracker ch%d' % (canal_tracker + 1))
+        return canal_sintetico[chave]
+
+    # estado por canal tracker
+    estado = [dict(sample=0, periodo=0, volume=64, nota_aberta=None,
+                   porta_alvo=0) for _ in range(n_canais)]
+    linha_global = 0
+    ordem_idx = 0
+    visitadas = Counter()
+    max_linhas = 64 * 256
+    while ordem_idx < len(ordens) and linha_global < max_linhas:
+        pat_idx = ordens[ordem_idx]
+        visitadas[ordem_idx] += 1
+        if visitadas[ordem_idx] > 2:
+            break  # loop de ordem (Bxx p/ trás): toca 2x e para
+        pat = patterns[pat_idx] if pat_idx < len(patterns) else b''
+        salto = None
+        quebra = None
+        for linha in range(64):
+            for ch in range(n_canais):
+                off = (linha * n_canais + ch) * 4
+                if off + 4 > len(pat):
+                    continue
+                b0, b1, b2, b3 = pat[off:off + 4]
+                periodo = ((b0 & 0x0F) << 8) | b1
+                sample_idx = (b0 & 0xF0) | (b2 >> 4)
+                efeito, param = b2 & 0x0F, b3
+                st = estado[ch]
+                if sample_idx:
+                    st['sample'] = sample_idx
+                    s_tmp = samples[sample_idx - 1] \
+                        if sample_idx <= len(samples) else None
+                    if s_tmp:
+                        st['volume'] = s_tmp['volume']
+                if efeito or param:
+                    efeitos_vistos[efeito] += 1
+                # efeitos de andamento/estrutura primeiro
+                if efeito == 0x0F and param:
+                    if param < 32:
+                        speed = param
+                    else:
+                        tempo = param
+                    bpm_eventos.append(
+                        (linha_global * (PPQ_MOD // 4),
+                         6 * tempo / max(1, speed)))
+                elif efeito == 0x0B:
+                    salto = param
+                elif efeito == 0x0D:
+                    quebra = (param >> 4) * 10 + (param & 0x0F)
+                # volume
+                if efeito == 0x0C:
+                    st['volume'] = min(64, param)
+                elif efeito == 0x0A:
+                    st['volume'] = max(0, min(64, st['volume']
+                                              + (param >> 4)
+                                              - (param & 0x0F)))
+                elif efeito == 0x0E and (param >> 4) in (0xA, 0xB):
+                    delta = param & 0x0F
+                    st['volume'] = max(0, min(64, st['volume'] + (
+                        delta if (param >> 4) == 0xA else -delta)))
+                # nota
+                s = samples[st['sample'] - 1] \
+                    if 1 <= st['sample'] <= len(samples) else None
+                if periodo and s and s['comprimento']:
+                    pitch = _periodo_para_midi(periodo,
+                                               s['finetune'])
+                    eh_bateria = s.get('decisao') == 'bateria_pcm'
+                    porta = efeito in (0x03, 0x05)
+                    if porta and st['nota_aberta'] is not None:
+                        # tone portamento: desliza sem retrigger;
+                        # aproxima mudando o pitch da nota aberta
+                        st['nota_aberta']['pitch'] = pitch
+                        efeitos_vistos['portamento_aproximado'] += 1
+                    else:
+                        # fecha nota anterior do canal
+                        if st['nota_aberta'] is not None:
+                            st['nota_aberta']['end_tick'] = \
+                                linha_global * (PPQ_MOD // 4)
+                            st['nota_aberta'] = None
+                        atraso = 0
+                        if efeito == 0x0E and (param >> 4) == 0xD:
+                            atraso = 1 if (param & 0x0F) >= speed // 2 \
+                                else 0
+                        ini_linha = linha_global + atraso
+                        canal = canal_de(ch, st['sample'], eh_bateria)
+                        vel = max(1, min(127, round(
+                            st['volume'] / 64 * 127)))
+                        nota = dict(
+                            channel=canal,
+                            pitch=(GM_POR_TIPO_MOD.get(
+                                s['analise'].get(
+                                    'tipo_bateria_nome')
+                                or ('hat_fechado'
+                                    if s['analise'].get('ruidoso')
+                                    else 'kick'), 36)
+                                if eh_bateria else pitch),
+                            velocity=vel,
+                            start_tick=ini_linha * (PPQ_MOD // 4),
+                            end_tick=(ini_linha + 1) * (PPQ_MOD // 4),
+                            track=canal,
+                            program=_programa_do_sample(s),
+                            bank_msb=0, bank_lsb=0, cc7=127,
+                            cc11=127, pan=64,
+                            mod_sample=s['indice'],
+                            mod_canal_tracker=ch)
+                        if s.get('decisao') == 'pcm':
+                            nota['mod_pcm'] = True
+                            nota['mod_pcm_idx'] = s['pcm_idx']
+                        if s.get('decisao') == 'bateria_pcm':
+                            nota['mod_pcm_idx'] = s['pcm_idx']
+                        if s.get('familia_mod'):
+                            nota['familia_mod'] = s['familia_mod']
+                        if s.get('decisao') == 'psg':
+                            nota['forcar_psg'] = True
+                        if efeito == 0x09 and param:
+                            nota['mod_offset'] = param * 256
+                        notas.append(nota)
+                        st['nota_aberta'] = nota
+                        st['periodo'] = periodo
+                        # retrigger E9x: repete dentro da linha;
+                        # aproxima com hit extra na linha seguinte
+                        if efeito == 0x0E and (param >> 4) == 0x9 \
+                                and (param & 0x0F):
+                            efeitos_vistos['retrigger_aproximado'] += 1
+                elif periodo == 0 and efeito == 0x0E \
+                        and (param >> 4) == 0xC:
+                    # note cut
+                    if st['nota_aberta'] is not None:
+                        st['nota_aberta']['end_tick'] = \
+                            linha_global * (PPQ_MOD // 4)
+                        st['nota_aberta'] = None
+                # slides de pitch sem nota nova: registra aproximação
+                if efeito in (0x01, 0x02) and param \
+                        and st['nota_aberta'] is not None:
+                    efeitos_vistos['pitch_slide_aproximado'] += 1
+                if efeito in (0x00, 0x04, 0x06, 0x07, 0x08) and param:
+                    # arpejo/vibrato/tremolo/pan: não traduzem p/
+                    # a grade de semicolcheia; contados, não fingidos
+                    efeitos_ignorados[efeito] += 1
+            linha_global += 1
+            if quebra is not None:
+                # Dxx: pula p/ a linha indicada da próxima ordem
+                # (aproximação: ordens seguintes começam na linha 0
+                # da grade; o deslocamento é registrado)
+                efeitos_vistos['pattern_break'] += 1
+                break
+        if salto is not None:
+            ordem_idx = salto
+        else:
+            ordem_idx += 1
+    for st in estado:
+        if st['nota_aberta'] is not None:
+            st['nota_aberta']['end_tick'] = \
+                linha_global * (PPQ_MOD // 4)
+    # duração padrão: nota melódica sustenta até a próxima do canal
+    # (já fechada acima); one-shot PCM/bateria dura 1 linha
+    for n in notas:
+        if n['end_tick'] <= n['start_tick']:
+            n['end_tick'] = n['start_tick'] + PPQ_MOD // 4
+    notas.sort(key=lambda n: (n['start_tick'], n['channel'],
+                              n['pitch']))
+    max_tick = linha_global * (PPQ_MOD // 4)
+    bpm = bpm_eventos[0][1] if bpm_eventos else 125.0
+    # BPM dominante ponderado por linhas
+    peso = Counter()
+    for i, (tick, b) in enumerate(bpm_eventos):
+        prox = bpm_eventos[i + 1][0] if i + 1 < len(bpm_eventos) \
+            else max_tick
+        peso[round(b, 2)] += max(0, prox - tick)
+    if peso:
+        bpm = peso.most_common(1)[0][0]
+    duracao = max_tick / PPQ_MOD * 60.0 / bpm if bpm else 0.0
+    track_names = {ch: nome for ch, nome in nomes_canal.items()}
+    track_names[9] = 'bateria (samples .mod)'
+    midi = dict(
+        format=1, ppq=PPQ_MOD, notes=notas, max_tick=max_tick,
+        tempo_events=[(t, int(60e6 / b)) for t, b in bpm_eventos],
+        dominant_us=int(60e6 / bpm), bpm=bpm,
+        duration_sec=duracao, time_sig=(4, 4),
+        time_sigs=[(0, 4, 4)], track_names=track_names,
+        track_channels={ch: {ch} for ch in track_names},
+        pitch_bend_count={}, pitch_bend_range={}, pan_values={},
+        mod_count={}, sysex_count=0, sustain_held=0)
+    info = dict(
+        formato='ProTracker .mod', titulo=titulo,
+        assinatura=assinatura.decode('latin-1'),
+        canais_tracker=n_canais, samples_total=len(samples),
+        patterns=n_patterns, ordens=len(ordens),
+        linhas=linha_global, modo_sample=modo_sample,
+        decisoes=decisoes, patches_mod=patches_mod,
+        samples_pcm=samples_pcm,
+        efeitos_vistos={str(k): v for k, v in
+                        sorted(efeitos_vistos.items(),
+                               key=lambda kv: str(kv[0]))},
+        efeitos_ignorados={hex(k): v for k, v in
+                           sorted(efeitos_ignorados.items())},
+        limites=[
+            'efeitos de tracker nem todos traduzem: arpejo (0xx), '
+            'vibrato (4xx/6xx), tremolo (7xx) e pan (8xx) são '
+            'contados e ignorados na grade de semicolcheia; '
+            'portamento/slide são aproximados no pitch',
+            'sample melódico sustentado vira patch FM aproximado '
+            'por análise espectral, não clonagem do sample',
+            'sample PCM longo é truncado em 1,2 s (declarado por '
+            'sample); orçamento DualPCM = 2 canais, bateria tem '
+            'prioridade sobre sample melódico no PCM',
+            'direitos dos samples são de quem fez o .mod; o '
+            'arranjo carrega os samples PCM decididos',
+        ])
+    return midi, info
+
+
+def _programa_do_sample(s):
+    """Programa GM representativo p/ classificação de função."""
+    an = s.get('analise') or {}
+    fam = an.get('familia_dica')
+    return {'baixo_synth': 38, 'pad': 88, 'piano': 0,
+            'orgao_hammond': 16, 'lead': 80, 'sino': 9,
+            'harpa': 46}.get(fam, 80)
+
+
 # Nomes GM (0-127) p/ auditoria de tradução instrumento a instrumento
 NOMES_GM = [
     'Piano acústico', 'Piano brilhante', 'Piano elétrico (grand)',
@@ -911,8 +2087,15 @@ def alocar(midi, infos, perfil='dualpcm'):
         return [c for c in ativas[alvo]
                 if c['start_step'] < fim and ini < c['end_step']]
 
+    notas_mod_pcm = []
     for n in melodicas:
         ini, fim = n['start_step'], n['end_step']
+        if n.get('mod_pcm') and perfil in ('dualpcm', 'pcm'):
+            # sample melódico .mod decidido p/ PCM: toca o sample
+            # de verdade num canal PCM (depois da bateria, que tem
+            # prioridade de orçamento); SMPS cai no FM abaixo
+            notas_mod_pcm.append(n)
+            continue
         # duplicação exata já soando com prioridade >= : descarta
         dup = [c for alvo in range(len(prof['nomes']))
                for c in ativas[alvo]
@@ -925,6 +2108,14 @@ def alocar(midi, infos, perfil='dualpcm'):
         secao = ini // 64
         pref = _preferencia(n['funcao'], indice_funcao[n['channel']],
                             tem_baixo, perfil)
+        if n.get('forcar_psg') and prof['psg_lista']:
+            # sample .mod de onda quadrada: PSG é a tradução
+            # (baixo quadrado prefere o PSG de apoio grave)
+            lista_psg = list(prof['psg_lista'])
+            if n['funcao'] == 'baixo':
+                lista_psg = lista_psg[::-1]
+            pref = lista_psg + [
+                p for p in pref if p not in prof['psg_lista']]
         mapeado = mapa_secao.get((secao, n['channel'],
                                   n.get('voice_rank', 0)))
         if mapeado is not None and mapeado in pref:
@@ -993,6 +2184,16 @@ def alocar(midi, infos, perfil='dualpcm'):
             continue
         tipo, prio, _nome = entrada
         alvos = prof['bateria_alvos'][tipo]
+        if n.get('mod_pcm_idx') is not None and \
+                perfil == 'dualpcm' and tipo in (
+                    'hat_fechado', 'hat_aberto', 'ride',
+                    'perc', 'perc_noise'):
+            # sample .mod de verdade não toca no noise PSG: tenta
+            # o PCM2 antes de cair p/ o noise genérico (hat/ride
+            # ficam no noise: sample de hat é ruído, o noise PSG
+            # traduz bem e libera o PCM2 p/ snare/sample melódico)
+            if tipo in ('perc', 'perc_noise'):
+                alvos = [6, prof['noise_idx']]
         colocado = False
         for i, alvo in enumerate(alvos):
             chave = (alvo, n['start_step'])
@@ -1004,14 +2205,32 @@ def alocar(midi, infos, perfil='dualpcm'):
                 break
         if not colocado:
             descartes_bat['bateria_conflito_mesmo_passo'] += 1
+    # samples melódicos .mod no PCM: orçamento depois da bateria
+    # (kick PCM1 e snare PCM2 vencem; conflito é registrado)
+    mod_pcm_mantidas = 0
+    for n in notas_mod_pcm:
+        alvos_pcm = [6, 5] if perfil == 'dualpcm' else [5]
+        colocado = False
+        for alvo in alvos_pcm:
+            chave = (alvo, n['start_step'])
+            if chave not in hits:
+                hits[chave] = (60, n, 'mod_pcm')
+                colocado = True
+                mod_pcm_mantidas += 1
+                break
+        if not colocado:
+            descartes['mod_pcm_sem_canal'] += 1
     hits_bateria = [(alvo, passo, dados[1], dados[2])
                     for (alvo, passo), dados in sorted(hits.items())]
     stats = dict(
         perfil=perfil,
         notas_melodicas_entrada=len(melodicas),
-        notas_melodicas_mantidas=len(colocadas),
+        notas_melodicas_mantidas=len(colocadas) + mod_pcm_mantidas,
+        notas_mod_pcm=mod_pcm_mantidas,
         notas_bateria_entrada=len(bateria),
-        notas_bateria_mantidas=len(hits_bateria),
+        notas_bateria_mantidas=sum(
+            1 for _a, _p, _n, t in hits_bateria
+            if t != 'mod_pcm'),
         descartes=dict(descartes),
         descartes_bateria=dict(descartes_bat),
         bateria_sem_mapeamento={str(k): v for k, v in
@@ -1024,7 +2243,7 @@ def alocar(midi, infos, perfil='dualpcm'):
                                          for c in colocadas)),
         bateria_por_tipo=dict(Counter(t for _, _, _, t in hits_bateria)),
         bateria_fallbacks=dict(fallbacks),
-        bateria_traducao=[dict(nota_gm=p,
+        bateria_tradução=[dict(nota_gm=p,
                                nome=MAPA_BATERIA_GM[p][2],
                                tipo=MAPA_BATERIA_GM[p][0],
                                notas=cont)
@@ -1258,14 +2477,23 @@ _CARRIERS = {0: (3,), 1: (3,), 2: (3,), 3: (3,), 4: (1, 3),
 
 def _ins_fm(name, familia, brilho=0, fb_delta=0):
     alg, fb, ops = PATCHES[familia]
+    if familia in PATCHES_CUSTOM:
+        # patch da pessoa: identidade preservada (sem brilho do
+        # refinamento por cima) e nome dela no instrumento
+        name = 'FM ' + PATCHES_CUSTOM[familia]['nome']
+        brilho = 0
     fb = max(0, min(7, fb + fb_delta))
     data = bytes([0xF4, (alg << 4) | fb, 0, 0x20])
     for idx in (0, 2, 1, 3):  # ordem interna OPN 1/3/2/4
-        dt, mult, tl, ar, dr, d2r, sl, rr = ops[idx]
+        op = ops[idx]
+        dt, mult, tl, ar, dr, d2r, sl, rr = op[:8]
+        rs, ssg, am = (op[8:11] + (0, 0, 0))[:3] \
+            if len(op) > 8 else (0, 0, 0)
         if idx not in _CARRIERS.get(alg, (3,)):
             tl = max(0, min(127, tl + brilho))
-        data += bytes([(dt << 4) | mult, tl, ar, dr, d2r,
-                       (sl << 4) | rr, 0, 0])
+        data += bytes([(dt << 4) | mult, tl,
+                       (rs << 6) | ar, (am << 7) | dr, d2r,
+                       (sl << 4) | rr, ssg, 0])
     body = (struct.pack('<HH', 219, 1)
             + _feature(b'NA', name.encode() + b'\0')
             + _feature(b'FM', data)
@@ -1488,7 +2716,8 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
     if ajustes:
         mix_info['ajustes_refinamento'] = {
             k: v for k, v in ajustes.items()
-            if k not in ('pan_por_canal_fonte', 'vocal')}
+            if k not in ('pan_por_canal_fonte', 'vocal',
+                         'mod_samples')}
         if pan_canal:
             mix_info['ajustes_refinamento']['pan_por_canal_fonte'] = {
                 str(k): v for k, v in sorted(pan_canal.items())}
@@ -1496,9 +2725,11 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
     linhas_onset = {}
     for c in colocadas:
         alvo = c['alvo']
-        familia = familia_do_programa(c['program'])
+        familia = c.get('familia_mod') or \
+            familia_do_programa(c['program'])
         if c['funcao'] == 'melodia' and familia == 'dist':
             familia = 'lead'  # presença da melodia sobre a base
+        familia = _familia_efetiva(c['funcao'], familia)
         pitch_out = c['pitch_out']
         reducao = 0
         if c['funcao'] in ('harmonia', 'contramelodia', 'arpejo'):
@@ -1589,9 +2820,40 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
         return max(8, min(15, base + vol_noise_delta
                           + (1 if reforco_pcm else 0)))
 
+    # samples .mod de verdade no PCM (tradutor sample->instrumento):
+    # instrumento por sample, nota 108 = taxa nativa de 13.750 Hz,
+    # pitch da nota desloca a reprodução como no tracker
+    mod_samples = ajustes.get('mod_samples') or []
+    mod_blocks = []
+    ins_mod = {}
+
+    def _ins_mod(idx):
+        if idx not in ins_mod:
+            info_s = mod_samples[idx]
+            ins_mod[idx] = len(instrumentos)
+            instrumentos.append(_ins_sample(
+                info_s['nome'], len(samples) + len(mod_blocks)))
+            mod_blocks.append(_sample_block(
+                'mod%d' % (idx + 1), info_s['u8'],
+                srate=SR_PCM_MOD))
+        return ins_mod[idx]
+
+    mix_info['mod_pcm_notas'] = 0
     for alvo, passo, n, tipo in hits_bateria:
         vel = n['velocity'] / 127.0
-        if tipo == 'kick':
+        if n.get('mod_pcm_idx') is not None and mod_samples \
+                and alvo != noise_idx:
+            nota_mod = 108
+            if tipo == 'mod_pcm':
+                nota_mod = max(60, min(156, 108 + n['pitch']
+                                       - mod_samples[
+                                           n['mod_pcm_idx']]
+                                       .get('nota_base', 48)))
+            linhas[alvo][passo] = (
+                nota_mod, _ins_mod(n['mod_pcm_idx']),
+                _vol_pcm(round(118 + 9 * vel)))
+            mix_info['mod_pcm_notas'] += 1
+        elif tipo == 'kick':
             linhas[alvo][passo] = (108, ins_kick,
                                    _vol_pcm(round((124 if reforco_pcm else 119) + (3 if reforco_pcm else 8) * vel)))
         elif tipo == 'snare':
@@ -1703,7 +2965,8 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
             ins = len(instrumentos)
             instrumentos.append(_ins_sample(
                 'Vocal PCM2 compasso %d' % (compasso + 1),
-                len(samples) + len(vocal_blocks)))
+                len(samples) + len(mod_blocks)
+                + len(vocal_blocks)))
             vocal_blocks.append(_sample_block(
                 'vocal%d' % (compasso + 1),
                 vocal['chunks'][compasso], srate=SR_VOCAL))
@@ -1715,6 +2978,7 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
             mix_info['vocal_notas'] += 1
     sample_blocks = [_sample_block(n, s) for n, s in
                      zip(['kick', 'snare', 'tom'], samples)]
+    sample_blocks += mod_blocks
     sample_blocks += vocal_blocks
     return linhas, instrumentos, sample_blocks, mix_info
 
@@ -2061,8 +3325,10 @@ def _smps_voice_bytes(familia):
                3: 0x80 if alg == 7 else 0}
     dados = bytearray([(fb << 3) | alg])
     dados += bytes((ops[i][0] << 4) | ops[i][1] for i in ordem)  # DT/MULT
-    dados += bytes(ops[i][3] for i in ordem)                      # RS/AR
-    dados += bytes(ops[i][4] for i in ordem)                      # AM/DR
+    dados += bytes(((ops[i][8] if len(ops[i]) > 8 else 0) << 6)
+                   | ops[i][3] for i in ordem)                   # RS/AR
+    dados += bytes(((ops[i][10] if len(ops[i]) > 10 else 0) << 7)
+                   | ops[i][4] for i in ordem)                   # AM/DR
     dados += bytes(ops[i][5] for i in ordem)                      # D2R
     dados += bytes((ops[i][6] << 4) | ops[i][7] for i in ordem)  # SL/RR
     dados += bytes((ops[i][2] & 0x7F) | mascara[i] for i in ordem)  # TL
@@ -2078,7 +3344,7 @@ def _smps_familia(nota):
     familia = familia_do_programa(nota['program'])
     if nota['funcao'] == 'melodia' and familia == 'dist':
         familia = 'lead'
-    return familia
+    return _familia_efetiva(nota['funcao'], familia)
 
 
 def _smps_nivel(nota):
@@ -2506,7 +3772,7 @@ def validar_smps_bin(dados):
 
 
 
-def _traducao_instrumentos(infos, colocadas, perfil='dualpcm'):
+def _tradução_instrumentos(infos, colocadas, perfil='dualpcm'):
     """Tabela instrumento a instrumento: programa GM -> família ->
     patch -> canal de destino, com notas de entrada/mantidas.
     Nenhum instrumento some sem registro."""
@@ -2526,11 +3792,11 @@ def _traducao_instrumentos(infos, colocadas, perfil='dualpcm'):
                 programa_gm=None, instrumento='Bateria/percussão GM',
                 familia='bateria',
                 patch=('PCM1 kick + PCM2 snare/tom/crash + noise '
-                       'hat/ride + PSG perc (ver bateria_traducao)'
+                       'hat/ride + PSG perc (ver bateria_tradução)'
                        if perfil == 'dualpcm' else
                        'PCM mono kick/snare/tom/crash por '
                        'prioridade + noise hat/ride + PSG perc '
-                       '(ver bateria_traducao)'),
+                       '(ver bateria_tradução)'),
                 funcao='bateria', notas_entrada=info['notas'],
                 notas_mantidas=None,
                 canais_destino=(['PCM1 kick', 'PCM2 snare/tom',
@@ -2564,7 +3830,7 @@ def _arranjar_smps(entrada, dir_saida, titulo, midi, infos, quant,
                    ffmpeg=None, guia_resumo=None, origem=None,
                    nome_base=None, fontes_resumo=None, estrito_resumo=None,
                    extras_auditoria=None, total_steps_override=None,
-                   ajustes_preview=None):
+                   ajustes_preview=None, auditoria_patches=None):
     stem = nome_base or os.path.splitext(
         os.path.basename(entrada))[0]
     if not titulo:
@@ -2622,6 +3888,8 @@ def _arranjar_smps(entrada, dir_saida, titulo, midi, infos, quant,
             'validado estruturalmente (parser próprio); ainda não '
             'testado montado numa ROM/emulador',
         ])
+    if auditoria_patches:
+        auditoria['patches_personalizados'] = auditoria_patches
     if guia_resumo:
         auditoria['guia_mp3'] = guia_resumo
     if fontes_resumo:
@@ -2694,6 +3962,7 @@ def _arranjar_smps(entrada, dir_saida, titulo, midi, infos, quant,
 
 EXT_AUDIO = ('.mp3', '.wav', '.ogg', '.flac', '.m4a')
 EXT_MIDI = ('.mid', '.midi')
+EXT_MOD = ('.mod',)
 
 
 class ErroUso(RuntimeError):
@@ -3254,35 +4523,343 @@ def _achar_demucs():
     return None
 
 
-def _separar_demucs(audio, dir_tmp):
-    """Demucs -> [(stem, caminho_wav)]; erro claro se ausente."""
-    exe = _achar_demucs()
-    if not exe:
-        sistema = platform.system()
-        cmd = ('py -m pip install demucs' if sistema == 'Windows'
-               else 'python3 -m pip install demucs')
-        raise ErroUso(
-            '--separar pede o Demucs (separação de stems), que não '
-            'está instalado. Instale com:\n    %s\n'
-            '(é pesado: PyTorch + modelo; sem ele, rode sem '
-            '--separar e o Basic Pitch transcreve a mix inteira).'
-            % cmd)
-    r = subprocess.run([exe, '-o', dir_tmp, audio],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       text=True)
-    if r.returncode != 0:
-        raise ErroUso('o Demucs falhou:\n%s'
-                      % (r.stderr or '')[-1500:])
-    stems = []
-    for raiz, _dirs, arquivos in os.walk(dir_tmp):
-        for f in sorted(arquivos):
-            if f.lower().endswith('.wav'):
-                stems.append((os.path.splitext(f)[0],
-                              os.path.join(raiz, f)))
-    if not stems:
-        raise ErroUso('o Demucs rodou mas não gerou stems em %s'
-                      % dir_tmp)
+MODELO_STEMS_PADRAO = 'htdemucs.yaml'
+_STEMS_ESPERADOS = ('vocals', 'bass', 'drums', 'other',
+                    'guitar', 'piano')
+
+
+def _instrucoes_separar():
+    sistema = platform.system()
+    cmd = ('py -m pip install "audio-separator[cpu]"'
+           if sistema == 'Windows'
+           else "python3 -m pip install 'audio-separator[cpu]'")
+    return (
+        '--separar separa os stems (vocal/baixo/bateria/resto) com '
+        'o Demucs htdemucs via audio-separator, que não está '
+        'instalado.\nInstale uma vez (pesado: PyTorch + modelo '
+        'baixado na primeira execução; em CPU a separação leva '
+        'minutos por música e fica em cache):\n'
+        '    %s\n'
+        'Alternativa: pip install demucs (executável demucs '
+        'clássico, também detectado). Sem separador, rode com '
+        '--sem-separar e o Basic Pitch transcreve a mix inteira '
+        '(rascunho pior: bateria some, baixo e melodia se '
+        'misturam).' % cmd)
+
+
+def _separador_disponivel():
+    return bool(_achar_audio_separator() or _achar_demucs())
+
+
+def _stems_cache_dir():
+    env = os.environ.get('MID2MD_STEMS_CACHE')
+    if env:
+        return env
+    if platform.system() == 'Windows':
+        base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+        return os.path.join(base, 'mid2md', 'stems')
+    return os.path.join(os.path.expanduser('~'), '.cache',
+                        'mid2md', 'stems')
+
+
+def _pasta_cache_stems(audio, modelo):
+    stem = os.path.splitext(os.path.basename(audio))[0]
+    modelo_stem = os.path.splitext(os.path.basename(modelo))[0]
+    return os.path.join(
+        _stems_cache_dir(),
+        '%s-%s-%s' % (stem, _hash_arquivo(audio), modelo_stem))
+
+
+def _stems_do_cache(pasta):
+    stems = {}
+    if os.path.isdir(pasta):
+        for nome in _STEMS_ESPERADOS:
+            cand = os.path.join(pasta, nome + '.wav')
+            if os.path.exists(cand) and os.path.getsize(cand) > 0:
+                stems[nome] = cand
     return stems
+
+
+def _separar_stems(audio, modelo=MODELO_STEMS_PADRAO):
+    """Áudio -> ({stem: caminho_wav}, info). Cache por hash+modelo.
+
+    Caminho principal: Demucs htdemucs (vocal/baixo/bateria/resto)
+    via audio-separator, o mesmo instalador do --vocal; caminho
+    clássico: executável demucs, se for o que estiver instalado.
+    Erro claro se nenhum separador existir — nunca arquivo falso."""
+    pasta = _pasta_cache_stems(audio, modelo)
+    stems = _stems_do_cache(pasta)
+    if {'vocals', 'bass', 'drums', 'other'} <= set(stems):
+        return stems, dict(metodo='cache', modelo=modelo,
+                           pasta_cache=pasta, do_cache=True)
+    exe_sep = _achar_audio_separator()
+    exe_demucs = _achar_demucs()
+    if not exe_sep and not exe_demucs:
+        raise ErroUso(_instrucoes_separar())
+    import tempfile
+    os.makedirs(pasta, exist_ok=True)
+    print('Stems: separando vocal/baixo/bateria/resto com Demucs '
+          '(%s; pode levar minutos em CPU; fica em cache p/ as '
+          'próximas execuções)...' % os.path.basename(modelo))
+    with tempfile.TemporaryDirectory(prefix='mid2md-stems-') as tmp:
+        if exe_sep:
+            cmd = [exe_sep, os.path.abspath(audio),
+                   '--model_filename', os.path.basename(modelo),
+                   '--output_dir', tmp, '--output_format', 'WAV']
+            if os.path.exists(modelo):
+                cmd += ['--model_file_dir',
+                        os.path.dirname(os.path.abspath(modelo))]
+            metodo = ('Demucs %s via audio-separator'
+                      % os.path.basename(modelo))
+        else:
+            nome_modelo = os.path.splitext(
+                os.path.basename(modelo))[0]
+            cmd = [exe_demucs, '-n', nome_modelo, '-o', tmp,
+                   os.path.abspath(audio)]
+            metodo = 'Demucs %s (executável demucs)' % nome_modelo
+        r = subprocess.run(cmd, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True)
+        achados = {}
+        for raiz, _dirs, arquivos in os.walk(tmp):
+            for f in arquivos:
+                if not f.lower().endswith('.wav'):
+                    continue
+                baixo = f.lower()
+                for nome in _STEMS_ESPERADOS:
+                    if ('(%s)' % nome) in baixo or \
+                            os.path.splitext(baixo)[0] == nome:
+                        achados[nome] = os.path.join(raiz, f)
+        if r.returncode != 0 or not achados:
+            raise ErroUso(
+                'a separação de stems falhou:\n%s'
+                % (r.stderr or r.stdout or '')[-1500:])
+        for nome, caminho in achados.items():
+            shutil.copyfile(caminho,
+                            os.path.join(pasta, nome + '.wav'))
+    stems = _stems_do_cache(pasta)
+    if not stems:
+        raise ErroUso('a separação rodou mas não gerou stems '
+                      'reconhecíveis em %s' % pasta)
+    return stems, dict(metodo=metodo, modelo=modelo,
+                       pasta_cache=pasta, do_cache=False)
+
+
+def _ler_audio_mono_sr(path, sr_alvo=22050, ffmpeg=None):
+    """Áudio -> amostras mono float na taxa alvo (ffmpeg ou stdlib)."""
+    ffmpeg_bin = _achar_ferramenta('ffmpeg', ffmpeg, 'FFMPEG_BIN')
+    if ffmpeg_bin:
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix='.wav',
+                                   prefix='mid2md-audio-')
+        os.close(fd)
+        try:
+            _rodar([ffmpeg_bin, '-y', '-loglevel', 'error',
+                    '-i', path, '-ac', '1', '-ar', str(sr_alvo),
+                    '-codec:a', 'pcm_s16le', tmp])
+            amostras, sr = _ler_wav_mono(tmp)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        if sr == sr_alvo and amostras:
+            return amostras, sr
+    amostras, sr = _decodificar_guia(path, ffmpeg)
+    if sr == sr_alvo:
+        return amostras, sr
+    if sr > sr_alvo:
+        a = 1.0 - math.exp(-2 * math.pi * (sr_alvo / 2) / sr)
+        lp = 0.0
+        filtradas = []
+        for x in amostras:
+            lp += a * (x - lp)
+            filtradas.append(lp)
+        amostras = filtradas
+    n_saida = int(len(amostras) * sr_alvo / sr)
+    saida = []
+    for i in range(n_saida):
+        pos = i * sr / sr_alvo
+        j = int(pos)
+        frac = pos - j
+        x0 = amostras[j]
+        x1 = amostras[j + 1] if j + 1 < len(amostras) else x0
+        saida.append(x0 + (x1 - x0) * frac)
+    return saida, sr_alvo
+
+
+def _envelope_fluxo(amostras, sr, janela_seg=0.01):
+    """Envelope de energia + fluxo (subida) por janela de 10 ms."""
+    passo = max(1, int(sr * janela_seg))
+    env = []
+    for i in range(0, len(amostras), passo):
+        trecho = amostras[i:i + passo]
+        env.append(math.sqrt(sum(x * x for x in trecho)
+                             / max(1, len(trecho))))
+    fluxo = [0.0] + [max(0.0, env[i] - env[i - 1])
+                     for i in range(1, len(env))]
+    return env, fluxo
+
+
+def _estimar_bpm(path, ffmpeg=None):
+    """Estima o BPM por autocorrelação do fluxo de onsets.
+
+    Devolve (bpm, confianca) ou (None, 0). Faixa 40–180 BPM com
+    preferência suave pela região 60–140 (oitava errada é o erro
+    clássico; --bpm corrige)."""
+    try:
+        amostras, sr = _ler_audio_mono_sr(path, 22050, ffmpeg)
+    except (ErroUso, RuntimeError, wave.Error, EOFError):
+        return None, 0.0
+    if len(amostras) < sr * 4:
+        return None, 0.0
+    _env, fluxo = _envelope_fluxo(amostras, sr)
+    # realça onsets e tira a média
+    media = sum(fluxo) / len(fluxo)
+    f = [max(0.0, x - media) for x in fluxo]
+    energia = sum(x * x for x in f)
+    if energia <= 0:
+        return None, 0.0
+    melhor = (None, -1.0)
+    for bpm10 in range(400, 1801, 5):
+        bpm = bpm10 / 10.0
+        lag = int(round(60.0 / bpm * 100))  # janelas de 10 ms
+        if lag < 2 or lag >= len(f):
+            continue
+        soma = sum(f[i] * f[i - lag] for i in range(lag, len(f)))
+        # harmônicos: metade/dobro do período também contam
+        for mult, peso in ((2, 0.5), (3, 0.25)):
+            lag2 = lag * mult
+            if lag2 < len(f):
+                soma += peso * sum(f[i] * f[i - lag2]
+                                   for i in range(lag2, len(f)))
+        preferencia = 1.0 - 0.25 * abs(math.log2(bpm / 95.0))
+        score = soma / energia * max(0.4, preferencia)
+        if score > melhor[1]:
+            melhor = (bpm, score)
+    if melhor[0] is None:
+        return None, 0.0
+    return round(melhor[0], 1), round(min(1.0, melhor[1]), 3)
+
+
+def _detectar_bateria_stem(path, ffmpeg=None):
+    """Stem de bateria -> hits [(ini_s, fim_s, pitch_gm, velocity)].
+
+    Sem Basic Pitch: picos de fluxo em bandas grave (<150 Hz,
+    kick), média/aguda ruidosa (snare) e aguda curta/fraca (hat),
+    classificados pela razão de energia das bandas no ataque."""
+    amostras, sr = _ler_audio_mono_sr(path, 22050, ffmpeg)
+    if not amostras:
+        return [], dict(hits=0, por_tipo={})
+    a_grave = 1.0 - math.exp(-2 * math.pi * 150 / sr)
+    a_medio = 1.0 - math.exp(-2 * math.pi * 1200 / sr)
+    a_agudo = 1.0 - math.exp(-2 * math.pi * 5000 / sr)
+    lp_g = lp_m = lp_a = 0.0
+    bandas = [[], [], []]  # grave, medio, agudo (resíduo)
+    passo = max(1, int(sr * 0.005))  # janelas de 5 ms
+    acc = [0.0, 0.0, 0.0]
+    cont = 0
+    for x in amostras:
+        lp_g += a_grave * (x - lp_g)
+        lp_m += a_medio * (x - lp_m)
+        lp_a += a_agudo * (x - lp_a)
+        acc[0] += lp_g * lp_g
+        acc[1] += (lp_m - lp_g) ** 2
+        acc[2] += (x - lp_a) ** 2
+        cont += 1
+        if cont >= passo:
+            for b in range(3):
+                bandas[b].append(math.sqrt(acc[b] / cont))
+            acc = [0.0, 0.0, 0.0]
+            cont = 0
+    n = min(len(b) for b in bandas)
+    total = [bandas[0][i] + bandas[1][i] + bandas[2][i]
+             for i in range(n)]
+    fluxo = [0.0] + [max(0.0, total[i] - total[i - 1])
+                     for i in range(1, n)]
+    positivos = sorted(x for x in fluxo if x > 0)
+    if not positivos:
+        return [], dict(hits=0, por_tipo={})
+    p50 = positivos[len(positivos) // 2]
+    p90 = positivos[int(len(positivos) * 0.9)]
+    # limiar calibrado contra bateria de referência: 0,35
+    # gerava hit fantasma demais; 0,7 mantém kick/snare reais
+    limiar = p50 + 0.7 * max(1e-9, p90 - p50)
+    hits = []
+    ultimo = -100
+    for i in range(1, n - 1):
+        if fluxo[i] < limiar or fluxo[i] < fluxo[i - 1] or \
+                fluxo[i] < fluxo[i + 1]:
+            continue
+        if i - ultimo < 16:  # 80 ms entre hits
+            if hits and fluxo[i] > hits[-1][3]:
+                hits.pop()
+            else:
+                continue
+        # energia das bandas no ataque (40 ms)
+        fim = min(n, i + 8)
+        e = [sum(bandas[b][i:fim]) for b in range(3)]
+        soma_e = sum(e) or 1e-9
+        frac_grave, frac_medio, frac_agudo = (e[0] / soma_e,
+                                              e[1] / soma_e,
+                                              e[2] / soma_e)
+        forca = min(1.0, fluxo[i] / (p90 or 1e-9))
+        if frac_grave >= 0.55:
+            pitch, tipo = 36, 'kick'
+        elif frac_agudo >= 0.12 and forca < 0.5:
+            pitch, tipo = 42, 'hat_fechado'
+        elif frac_medio >= 0.42:
+            pitch, tipo = 38, 'snare'
+        elif frac_agudo > frac_grave:
+            pitch, tipo = 42, 'hat_fechado'
+        else:
+            pitch, tipo = 36, 'kick'
+        ini = i * 0.005
+        vel = int(round(55 + 65 * forca))
+        hits.append((ini, ini + 0.12, pitch, max(1, min(127, vel)),
+                     tipo, fluxo[i]))
+        ultimo = i
+    por_tipo = dict(Counter(h[4] for h in hits))
+    notas = [(h[0], h[1], h[2], h[3]) for h in hits]
+    return notas, dict(hits=len(notas), por_tipo=por_tipo,
+                       metodo='picos de fluxo por banda no stem '
+                              'de bateria (grave=kick, '
+                              'médio/agudo=snare, agudo fraco=hat)')
+
+
+def _filtrar_notas_papel(notas, papel):
+    """Limpeza por papel das notas do Basic Pitch de um stem.
+
+    notas: [(ini, fim, pitch, vel)]. Devolve (notas, removidas)."""
+    antes = len(notas)
+    if papel == 'vocals':
+        notas = [n for n in notas
+                 if 40 <= n[2] <= 88 and n[1] - n[0] >= 0.05]
+    elif papel == 'bass':
+        notas = [n for n in notas
+                 if n[2] <= 60 and n[1] - n[0] >= 0.05]
+        # baixo monofônico: em sobreposição fica a mais grave/forte
+        notas.sort(key=lambda n: (n[0], n[2]))
+        limpas = []
+        for n in notas:
+            if limpas and n[0] < limpas[-1][1] - 0.02:
+                anterior = limpas[-1]
+                if n[2] < anterior[2] or \
+                        (n[2] == anterior[2] and n[3] > anterior[3]):
+                    limpas[-1] = (anterior[0], max(anterior[1], n[1]),
+                                  n[2], max(anterior[3], n[3]))
+                continue
+            limpas.append(n)
+        notas = limpas
+    else:  # other/guitar/piano: harmonia sem excesso
+        notas = [n for n in notas
+                 if 33 <= n[2] <= 96 and n[1] - n[0] >= 0.04]
+        # teto de polifonia por onset: 4 notas mais fortes
+        por_onset = defaultdict(list)
+        for n in notas:
+            por_onset[round(n[0], 2)].append(n)
+        notas = []
+        for grupo in por_onset.values():
+            notas.extend(sorted(grupo, key=lambda n: -n[3])[:4])
+        notas.sort(key=lambda n: (n[0], n[2]))
+    return notas, antes - len(notas)
 
 
 # ---------------------------------------------------------------------
@@ -3329,7 +4906,7 @@ def _achar_audio_separator():
     aqui = os.path.dirname(os.path.abspath(__file__))
     bases = [aqui, os.path.dirname(aqui), os.getcwd()]
     for base in bases:
-        for venv in ('.venv-vocal', '.venv-mp3'):
+        for venv in ('.venv-vocal', '.venv-mp3', '.venv'):
             for sub in (os.path.join(venv, 'bin', 'audio-separator'),
                         os.path.join(venv, 'Scripts',
                                      'audio-separator.exe')):
@@ -3659,19 +5236,19 @@ def _vlq_bytes(valor):
     return bytes(reversed(partes))
 
 
-def _escrever_midi_junto(trilhas, path):
-    """Junta trilhas transcritas num MIDI formato 1, 120 BPM, ppq 480.
+def _escrever_midi_junto(trilhas, path, bpm=120.0):
+    """Junta trilhas transcritas num MIDI formato 1, ppq 480.
 
     trilhas: [{nome, canal, programa, notas:[(ini_s, fim_s, pitch,
-    velocity)]}]. A grade de 120 BPM preserva os tempos em segundos;
-    o andamento musical real deve ser revisado no transcrito.mid."""
+    velocity)]}]. O andamento gravado é o estimado da gravação (ou
+    --bpm), p/ a grade de semicolcheia do arranjador cair no tempo
+    da música; os tempos em segundos são preservados."""
     ppq = 480
-    tick_seg = ppq * 2.0  # 120 BPM: 2 beats/s
+    tick_seg = ppq * bpm / 60.0
+    us_beat = int(round(60e6 / bpm))
     chunks = []
-    meta = (b'\x00\xff\x03\x08MID2MD\x00'  # nome (ajustado abaixo)
-            )
     meta = (b'\x00\xff\x03' + bytes([6]) + b'MID2MD'
-            + b'\x00\xff\x51\x03\x07\xa1\x20'      # 500000 us = 120 BPM
+            + b'\x00\xff\x51\x03' + us_beat.to_bytes(3, 'big')
             + b'\x00\xff\x58\x04\x04\x02\x18\x08'  # 4/4
             + b'\x00\xff\x2f\x00')
     chunks.append(b'MTrk' + struct.pack('>I', len(meta)) + meta)
@@ -3702,44 +5279,88 @@ def _escrever_midi_junto(trilhas, path):
         f.write(cab + b''.join(chunks))
 
 
-# stem do Demucs -> (canal MIDI, programa GM, nome)
-_STEM_MAPA = {'vocals': (0, 52, 'vocals (coro)'),
-              'other': (1, 0, 'other (piano)'),
-              'bass': (2, 33, 'bass (baixo)'),
-              'guitar': (3, 27, 'guitar'),
-              'piano': (4, 0, 'piano')}
+# stem -> (canal MIDI, programa GM, nome com dica de função).
+# Os nomes carregam a dica que o classificador usa (vocal/melodia,
+# baixo, harmonia, bateria): a função de cada stem é conhecida,
+# não precisa ser adivinhada pela notabilidade.
+_STEM_MAPA = {'vocals': (0, 52, 'vocal melodia (coro)'),
+              'other': (1, 0, 'other harmonia (piano)'),
+              'bass': (2, 33, 'bass baixo'),
+              'guitar': (3, 27, 'guitar ritmica'),
+              'piano': (4, 0, 'piano harmonia'),
+              'drums': (9, 0, 'drums bateria')}
 
 
-def transcrever_audio(entrada, dir_saida, separar=False):
-    """Áudio sem MIDI -> transcrito.mid na saída + info da transcrição."""
+def transcrever_audio(entrada, dir_saida, separar=None,
+                      modelo_stems=MODELO_STEMS_PADRAO,
+                      bpm_override=None, ffmpeg=None):
+    """Áudio sem MIDI -> transcrito.mid na saída + info.
+
+    separar: True = stems exigidos (erro claro sem separador);
+    False = Basic Pitch na mix inteira; None = padrão inteligente
+    (stems se houver separador instalado, senão mix com aviso
+    declarado). Com stems, cada papel é transcrito no seu lugar:
+    vocal->melodia, baixo->baixo monofônico grave, resto->
+    harmonia, bateria->onsets detectados do stem (sem Basic
+    Pitch). O andamento é estimado do stem de bateria (ou da mix)
+    p/ a grade cair no tempo; --bpm manda."""
     import tempfile
     os.makedirs(dir_saida, exist_ok=True)
     destino = os.path.join(dir_saida, 'transcrito.mid')
+    if separar is None:
+        separar = _separador_disponivel()
+        padrao_automatico = True
+    else:
+        padrao_automatico = False
     if not separar:
         with tempfile.TemporaryDirectory(prefix='mid2md-bp-') as tmp:
             mid = _rodar_basic_pitch(entrada, tmp)
             shutil.copyfile(mid, destino)
         midi = parse_midi(destino)
+        aviso = ('transcrição automática é rascunho: confira e '
+                 'corrija o transcrito.mid (mix densa erra, bateria '
+                 'não é transcrita, grade de andamento do '
+                 'transcritor)')
+        if padrao_automatico:
+            aviso = ('sem separador de stems instalado, o Basic '
+                     'Pitch transcreveu a MIX inteira (rascunho '
+                     'pior). Instale audio-separator[cpu] p/ o '
+                     'modo com stems virar o padrão. ' + aviso)
         return destino, dict(
             tipo='audio_transcrito', arquivo=os.path.basename(entrada),
             transcritor='Basic Pitch (Spotify)', separar=False,
+            padrao_automatico=padrao_automatico,
             transcrito='transcrito.mid',
             notas_transcritas=len(midi['notes']),
-            aviso='transcrição automática é rascunho: confira e '
-                  'corrija o transcrito.mid (mix densa erra, bateria '
-                  'não é transcrita, grade de andamento do '
-                  'transcritor)')
-    with tempfile.TemporaryDirectory(prefix='mid2md-demucs-') as tmp:
-        stems = _separar_demucs(entrada, os.path.join(tmp, 'stems'))
-        trilhas = []
-        pulados = []
-        for stem, caminho in stems:
-            if stem == 'drums':
-                pulados.append('drums (Basic Pitch não transcreve '
-                               'bateria; stem ignorado)')
+            aviso=aviso)
+    stems, sep_info = _separar_stems(entrada, modelo_stems)
+    # andamento: --bpm manda; senão estima do stem de bateria
+    # (onsets mais limpos) ou da mix
+    if bpm_override:
+        bpm, bpm_info = float(bpm_override), dict(
+            fonte='--bpm', confianca=1.0)
+    else:
+        fonte_bpm = stems.get('drums') or entrada
+        bpm_est, conf = _estimar_bpm(fonte_bpm, ffmpeg)
+        if bpm_est:
+            bpm = bpm_est
+            bpm_info = dict(fonte='estimado do stem de bateria'
+                            if 'drums' in stems else
+                            'estimado da mix',
+                            confianca=conf)
+        else:
+            bpm, bpm_info = 120.0, dict(
+                fonte='padrão 120 (estimativa falhou; use --bpm)',
+                confianca=0.0)
+    trilhas = []
+    detalhes = {}
+    vocal_path = stems.get('vocals')
+    with tempfile.TemporaryDirectory(prefix='mid2md-stems-bp-') as tmp:
+        for stem in ('vocals', 'bass', 'other', 'guitar', 'piano'):
+            caminho = stems.get(stem)
+            if not caminho:
                 continue
-            canal, programa, nome = _STEM_MAPA.get(
-                stem, (5, 0, stem))
+            canal, programa, nome = _STEM_MAPA[stem]
             mid = _rodar_basic_pitch(
                 caminho, os.path.join(tmp, 'bp-' + stem))
             midi_stem = parse_midi(mid)
@@ -3747,21 +5368,61 @@ def transcrever_audio(entrada, dir_saida, separar=False):
                       _tick_para_seg(midi_stem, n['end_tick']),
                       n['pitch'], n['velocity'])
                      for n in midi_stem['notes']]
-            trilhas.append(dict(nome=nome, canal=canal,
-                                programa=programa, notas=notas))
-        if not trilhas:
-            raise ErroUso('nenhum stem transcritível foi gerado')
-        _escrever_midi_junto(trilhas, destino)
+            brutas = len(notas)
+            notas, removidas = _filtrar_notas_papel(notas, stem)
+            detalhes[stem] = dict(notas_brutas=brutas,
+                                  notas_usadas=len(notas),
+                                  removidas_filtro_papel=removidas)
+            if notas:
+                trilhas.append(dict(nome=nome, canal=canal,
+                                    programa=programa, notas=notas))
+        bateria_info = None
+        if stems.get('drums'):
+            notas_bat, bateria_info = _detectar_bateria_stem(
+                stems['drums'], ffmpeg)
+            detalhes['drums'] = bateria_info
+            if notas_bat:
+                canal, programa, nome = _STEM_MAPA['drums']
+                trilhas.append(dict(nome=nome, canal=canal,
+                                    programa=programa,
+                                    notas=notas_bat))
+    if not trilhas:
+        raise ErroUso('nenhum stem transcritível foi gerado')
+    # harmonia não dobra melodia/baixo nota a nota (mesmo onset+pitch)
+    ocupadas = set()
+    for t in trilhas:
+        if t['canal'] in (0, 2):
+            for ini, _fim, pitch, _vel in t['notas']:
+                ocupadas.add((round(ini, 2), pitch))
+    for t in trilhas:
+        if t['canal'] in (1, 3, 4):
+            antes = len(t['notas'])
+            t['notas'] = [n for n in t['notas']
+                          if (round(n[0], 2), n[2]) not in ocupadas]
+            if antes != len(t['notas']):
+                detalhes.setdefault('harmonia_dedupe', {})[
+                    t['nome']] = antes - len(t['notas'])
+    trilhas = [t for t in trilhas if t['notas']]
+    _escrever_midi_junto(trilhas, destino, bpm=bpm)
     midi = parse_midi(destino)
     return destino, dict(
         tipo='audio_transcrito_com_stems',
         arquivo=os.path.basename(entrada),
-        transcritor='Demucs + Basic Pitch (Spotify)', separar=True,
+        transcritor='Demucs (stems) + Basic Pitch por papel + '
+                    'bateria detectada do stem',
+        separar=True, padrao_automatico=padrao_automatico,
+        separacao=sep_info, bpm_usado=round(bpm, 2),
+        bpm_info=bpm_info,
         transcrito='transcrito.mid',
         notas_transcritas=len(midi['notes']),
-        stems=[t['nome'] for t in trilhas], stems_pulados=pulados,
+        stems=[t['nome'] for t in trilhas],
+        detalhes_por_stem=detalhes,
+        stem_vocal=vocal_path,
         aviso='transcrição automática é rascunho: confira e corrija '
-              'o transcrito.mid (bateria não transcrita)')
+              'o transcrito.mid (stems melhoram muito o papel de '
+              'cada instrumento e a bateria entra, mas nota '
+              'fantasma e erro de oitava ainda acontecem; nunca '
+              '1:1)')
 
 
 # ---------------------------------------------------------------------
@@ -5680,7 +7341,7 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
              sem_bateria_guia=False, refinar=None,
              preencher=True, reforco_pcm=True,
              vocal=False, vocal_modelo=None, vocal_limiar=0.35,
-             vocal_stem=None):
+             vocal_stem=None, patches=None, mod_sample='auto'):
     if vocal or vocal_stem:
         if not mp3_guia:
             raise ErroUso('--vocal exige o guia com a voz: '
@@ -5704,13 +7365,38 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
             if not os.path.exists(cache) and \
                     not _achar_audio_separator():
                 raise ErroUso(_instrucoes_vocal())
+    patches = patches or {}
+    auditoria_patches = aplicar_patches(
+        patches.get('patch'), patches.get('patch_familia'),
+        patches.get('patches'))
     os.makedirs(dir_saida, exist_ok=True)
     fontes_info = None
     fontes_resumo = None
     guia = None
     guia_resumo = None
     estrito_resumo = None
-    if estrito_mp3:
+    mod_info = None
+    eh_mod = os.path.splitext(entrada)[1].lower() == '.mod'
+    if eh_mod and (estrito_mp3 or entradas_extra):
+        raise ErroUso('.mod é fonte única: modo estrito/multi-'
+                      'fonte são p/ .mid + guia. Com .mod, o guia '
+                      '(--mp3) entra como relatório/--mp3-mix.')
+    if eh_mod:
+        try:
+            midi, mod_info = parse_mod(entrada,
+                                       modo_sample=mod_sample)
+        except ValueError as e:
+            raise ErroUso(str(e))
+        for chave, p in mod_info['patches_mod'].items():
+            PATCHES[chave] = p['patch']
+            PATCHES_CUSTOM[chave] = p
+        if bpm_override:
+            midi['bpm'] = bpm_override
+            midi['dominant_us'] = 60e6 / bpm_override
+        if mp3_guia:
+            guia = analisar_guia(mp3_guia, midi, ffmpeg=ffmpeg)
+        infos = analisar_canais(midi)
+    elif estrito_mp3:
         if not mp3_guia:
             raise ErroUso('--estrito-mp3 exige o guia: '
                           '--mp3 guia.mp3 --estrito-mp3')
@@ -5968,15 +7654,22 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
                               fontes_resumo=fontes_resumo,
                               estrito_resumo=estrito_resumo,
                               extras_auditoria=dict(
-                                  instrumentos_traducao=
-                                  _traducao_instrumentos(
+                                  instrumentos_tradução=
+                                  _tradução_instrumentos(
                                       infos, colocadas, driver),
                                   bateria_guia=bateria_guia_info,
                                   alertas_presenca=alertas_presenca,
                                   refinamento=refinamento_info,
-                                  canais_alvo=canais_info),
+                                  canais_alvo=canais_info,
+                                  mod=({k: v for k, v in
+                                        mod_info.items()
+                                        if k not in (
+                                            'patches_mod',
+                                            'samples_pcm')}
+                                       if mod_info else None)),
                               total_steps_override=total_steps_ref,
-                              ajustes_preview=ajustes_base or None)
+                              ajustes_preview=ajustes_base or None,
+                              auditoria_patches=auditoria_patches)
     max_step = total_steps_ref or max(
         [n['end_step'] for n in midi['notes']] or [64])
     total_steps = int(math.ceil(max_step / 64.0)) * 64
@@ -5999,6 +7692,11 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
                       'Autor: %s.' % AUTOR)
     ajustes_finais = dict(ajustes_base)
     ajustes_finais['reforco_pcm'] = bool(reforco_pcm)
+    if mod_info is not None:
+        ajustes_finais['mod_samples'] = mod_info['samples_pcm']
+        comentario += (' Fonte .mod: samples traduzidos por '
+                       'analise (PCM de verdade, patch FM '
+                       'aproximado ou PSG; ver auditoria).')
     if vocal_chunks:
         ajustes_finais['vocal'] = dict(
             chunks=vocal_chunks,
@@ -6082,7 +7780,7 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
         total_linhas=total_steps,
         orders=total_steps // 64,
         instrumentos_gerados=len(instrumentos),
-        instrumentos_traducao=_traducao_instrumentos(
+        instrumentos_tradução=_tradução_instrumentos(
             infos, colocadas, driver),
         mix=mix_info,
         bateria_guia=bateria_guia_info,
@@ -6110,6 +7808,12 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
             'ROM/binário de jogo: use --driver smps (.bin/.asm) ou '
             'o .vgm via XGM2/SGDK; ver docs/compatibilidade.md',
         ])
+    if auditoria_patches:
+        auditoria['patches_personalizados'] = auditoria_patches
+    if mod_info is not None:
+        auditoria['mod'] = {k: v for k, v in mod_info.items()
+                            if k not in ('patches_mod',
+                                         'samples_pcm')}
     if guia_resumo:
         auditoria['guia_mp3'] = guia_resumo
     if fontes_resumo:
@@ -6141,12 +7845,12 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog='mid2md',
-        description='MID2MD: arranja qualquer .mid para o Mega Drive '
+        description='MID2MD: arranja qualquer .mid ou .mod para o Mega Drive '
                     '(DualPCM/Furnace ou SMPS Sonic 1). Aceita MP3 '
                     'como guia junto do MIDI (--mp3), vocais '
                     'opcionais no PCM2 (--vocal) ou áudio sem MIDI '
                     '(transcrição com Basic Pitch). / MID2MD '
-                    'arranges any .mid for the Mega Drive/Genesis '
+                    'arranges any .mid or .mod for the Mega Drive/Genesis '
                     '(DualPCM/Furnace or Sonic 1 SMPS), optionally '
                     'following an MP3 guide (--mp3), with optional '
                     'vocals on PCM2 (--vocal), or transcribing '
@@ -6158,12 +7862,14 @@ def main(argv=None):
                '  mid2md musica.mid --mp3 guia.mp3 -o saida\n'
                '  mid2md musica.mid --mp3 guia.mp3 --vocal -o saida\n'
                '  mid2md musica.mid --driver smps -o saida\n'
-               '  mid2md musica.mp3 -o saida',
+               '  mid2md musica.mp3 -o saida\n'
+               '  mid2md musica.mod -o saida',
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('entrada', nargs='+',
                     help='arquivo(s) de entrada: um ou vários '
                          '.mid/.midi da mesma música (seleção por '
-                         'pontuação), ou um áudio '
+                         'pontuação), um .mod (ProTracker, samples '
+                         'traduzidos), ou um áudio '
                          '(.mp3/.wav/.ogg/.flac) p/ transcrever')
     ap.add_argument('-o', '--saida', required=True,
                     help='diretório de saída')
@@ -6230,8 +7936,24 @@ def main(argv=None):
                          'bateria PCM (saturacao, cauda, coluna no '
                          'teto, camada FM/noise); padrao: ligado')
     ap.add_argument('--separar', action='store_true',
-                    help='áudio sem MIDI: separa stems com Demucs '
-                         'antes de transcrever (se instalado)')
+                    help='áudio sem MIDI: separa stems '
+                         '(vocal/baixo/bateria/resto, Demucs '
+                         'htdemucs) e transcreve cada papel no '
+                         'seu lugar. JÁ É O PADRÃO quando o '
+                         'separador está instalado; explícito, '
+                         'exige o separador (erro claro sem ele)')
+    ap.add_argument('--sem-separar', action='store_true',
+                    help='áudio sem MIDI: transcreve a mix '
+                         'inteira com o Basic Pitch, sem stems '
+                         '(rascunho pior: bateria some)')
+    ap.add_argument('--separar-modelo', default=None,
+                    metavar='MODELO',
+                    help='modelo de stems do --separar: nome no '
+                         'catálogo do audio-separator ou caminho '
+                         'local (padrão: htdemucs.yaml; '
+                         'htdemucs_ft.yaml é mais preciso e mais '
+                         'lento, htdemucs_6s.yaml separa também '
+                         'guitarra e piano)')
     ap.add_argument('--vocal', action='store_true',
                     help='OPCIONAL: separa a voz do guia (--mp3) '
                          'com Mel-Band Roformer e toca a voz de '
@@ -6254,6 +7976,32 @@ def main(argv=None):
     ap.add_argument('--vocal-stem', default=None, metavar='VOZ.WAV',
                     help='usa esta voz já separada em vez de rodar '
                          'o Roformer (implica --vocal)')
+    ap.add_argument('--mod-sample', choices=('auto', 'pcm', 'fm'),
+                    default='auto',
+                    help='entrada .mod: tradutor sample->'
+                         'instrumento. auto (padrão) decide por '
+                         'sample (percussivo/one-shot -> PCM de '
+                         'verdade, sustentado com loop -> patch '
+                         'FM aproximado, quadrada -> PSG); pcm '
+                         'força sample no PCM; fm força patch FM '
+                         '(percussão continua na bateria)')
+    ap.add_argument('--patch', action='append', default=[],
+                    metavar='ARQUIVO[:NOME]',
+                    help='patch personalizado p/ a melodia: '
+                         'SysEx DX7 (.syx, banco ou voz), Furnace '
+                         '.fui, OPM .opm, TFM .tfi ou DefleMask '
+                         '.dmp; seletor opcional :nome ou :numero '
+                         '(ex.: banco.syx:E.PIANO 1)')
+    ap.add_argument('--patch-familia', action='append', default=[],
+                    metavar='FAMILIA=ARQUIVO[:NOME]',
+                    help='troca o patch de uma familia/funcao '
+                         '(ex.: piano=banco.syx:E.PIANO 1, '
+                         'baixo=ripado.tfi, '
+                         'cordas_ensemble=banco.syx:STRINGS 1)')
+    ap.add_argument('--patches', default=None, metavar='PASTA',
+                    help='pasta de patches nomeados pela '
+                         'familia/funcao (piano.syx, melodia.tfi, '
+                         'baixo.opm...)')
     ap.add_argument('--furnace', default=None,
                     help='caminho do executável do Furnace '
                          '(exports opcionais)')
@@ -6270,6 +8018,9 @@ def main(argv=None):
         ext = os.path.splitext(entradas[0])[1].lower()
         origem = None
         nome_base = None
+        guia_audio = None
+        vocal_stem_efetivo = args.vocal_stem
+        bpm_override_efetivo = args.bpm
         entrada_midi = entradas[0]
         entradas_extra = entradas[1:]
         if ext in EXT_AUDIO:
@@ -6287,26 +8038,74 @@ def main(argv=None):
                 raise ErroUso('--mp3-mix precisa de MIDI + --mp3 '
                               'guia; com áudio sozinho não há mix '
                               'p/ ajustar.')
-            if args.vocal or args.vocal_stem:
-                raise ErroUso('--vocal precisa de MIDI + --mp3 '
-                              'guia (a voz vem do guia); com áudio '
-                              'sozinho, passe o .mid como entrada.')
+            if args.separar and args.sem_separar:
+                raise ErroUso('--separar e --sem-separar são '
+                              'opostos; escolha um.')
+            if (args.vocal or args.vocal_stem) and \
+                    args.driver != 'dualpcm':
+                raise ErroUso(
+                    '--vocal só no perfil DualPCM (voz no PCM2, '
+                    'kick no PCM1); com --driver %s rode sem '
+                    '--vocal.' % args.driver)
             nome_base = os.path.splitext(
                 os.path.basename(entradas[0]))[0]
+            separar = (True if args.separar
+                       else False if args.sem_separar else None)
             entrada_midi, origem = transcrever_audio(
-                entradas[0], args.saida, separar=args.separar)
+                entradas[0], args.saida, separar=separar,
+                modelo_stems=args.separar_modelo or
+                MODELO_STEMS_PADRAO,
+                bpm_override=args.bpm, ffmpeg=args.ffmpeg)
             print('Transcrição: %s -> %s (%d notas). %s'
                   % (origem['arquivo'], origem['transcrito'],
                      origem['notas_transcritas'], origem['aviso']))
-        elif ext in EXT_MIDI:
+            if origem.get('separar'):
+                print('Stems: %s (%s%s) | BPM %s (%s) | por stem: '
+                      '%s'
+                      % (', '.join(origem['stems']),
+                         origem['separacao']['metodo'],
+                         ', do cache' if origem['separacao']
+                         ['do_cache'] else '',
+                         origem['bpm_usado'],
+                         origem['bpm_info']['fonte'],
+                         {k: (v.get('notas_usadas')
+                              if isinstance(v, dict) else v)
+                          for k, v in
+                          origem['detalhes_por_stem'].items()}))
+            # --vocal junto do áudio sozinho: a voz vem do stem
+            # vocal da separação (Demucs) e substitui a melodia
+            # FM transcrita; o próprio áudio vira o guia
+            if args.vocal or args.vocal_stem:
+                guia_audio = entradas[0]
+                if not args.vocal_stem and origem.get('stem_vocal'):
+                    vocal_stem_efetivo = origem['stem_vocal']
+            # o BPM já foi gravado no transcrito.mid; não aplicar
+            # de novo no arranjo (dobraria o andamento)
+            bpm_override_efetivo = None
+        elif ext in EXT_MIDI or ext in EXT_MOD:
+            if ext in EXT_MOD and entradas_extra:
+                raise ErroUso(
+                    '.mod é fonte única (vários arquivos são p/ '
+                    'vários .mid da mesma música).')
+            if ext in EXT_MOD and (args.estrito_mp3 or args.refinar):
+                raise ErroUso(
+                    'modo estrito/refinamento são p/ .mid + guia; '
+                    'com .mod o guia (--mp3) entra como '
+                    'relatório/--mp3-mix.')
+            if ext not in EXT_MOD and args.mod_sample != 'auto':
+                raise ErroUso('--mod-sample só faz sentido com '
+                              'entrada .mod.')
             for caminho in entradas_extra:
                 if os.path.splitext(caminho)[1].lower() not in EXT_MIDI:
                     raise ErroUso(
                         'com vários arquivos, todos devem ser .mid '
                         '(o MP3 guia vai em --mp3): %s' % caminho)
-            if args.separar:
-                raise ErroUso('--separar é só p/ entrada em áudio '
-                              '(separar stems antes de transcrever).')
+            if args.separar or args.sem_separar or \
+                    args.separar_modelo:
+                raise ErroUso('--separar/--sem-separar/'
+                              '--separar-modelo são só p/ entrada '
+                              'em áudio (stems antes de '
+                              'transcrever).')
             if args.mp3 and not os.path.exists(args.mp3):
                 raise ErroUso('guia não encontrado: %s' % args.mp3)
             if args.mp3_mix and not args.mp3:
@@ -6339,17 +8138,21 @@ def main(argv=None):
                               % args.vocal_stem)
         else:
             raise ErroUso(
-                'extensão não suportada: %s. Use .mid/.midi, ou '
-                'áudio .mp3/.wav/.ogg/.flac p/ transcrever.' % ext)
+                'extensão não suportada: %s. Use .mid/.midi, '
+                '.mod, ou áudio .mp3/.wav/.ogg/.flac p/ '
+                'transcrever.' % ext)
         auditoria, fur_path, audit_path = arranjar(
             entrada_midi, args.saida, titulo=args.titulo,
             amostra_seg=args.amostra_seg,
             fazer_exports=not args.sem_exports, driver=args.driver,
             loop=args.loop, furnace=args.furnace, ffmpeg=args.ffmpeg,
-            mp3_guia=args.mp3, mp3_mix=args.mp3_mix,
+            mp3_guia=args.mp3 or guia_audio,
+            mp3_mix=args.mp3_mix,
             nome_base=nome_base, origem=origem,
-            entradas_extra=entradas_extra, bpm_override=args.bpm,
-            estrito_mp3=bool(args.mp3 and not args.sem_estrito),
+            entradas_extra=entradas_extra,
+            bpm_override=bpm_override_efetivo,
+            estrito_mp3=bool(args.mp3 and not args.sem_estrito
+                             and ext not in EXT_MOD),
             sem_bateria_guia=args.sem_bateria_guia,
             refinar=(True if args.refinar
                      else False if args.sem_refinar else None),
@@ -6357,10 +8160,29 @@ def main(argv=None):
             reforco_pcm=not args.sem_reforco_pcm,
             vocal=args.vocal, vocal_modelo=args.vocal_modelo,
             vocal_limiar=args.vocal_limiar,
-            vocal_stem=args.vocal_stem)
+            vocal_stem=vocal_stem_efetivo,
+            patches=dict(patch=args.patch,
+                         patch_familia=args.patch_familia,
+                         patches=args.patches),
+            mod_sample=args.mod_sample)
     except ErroUso as e:
         print('Erro: %s' % e, file=sys.stderr)
         return 2
+    for p in auditoria.get('patches_personalizados', []):
+        print('Patch personalizado: %s %s <- %s (%s)'
+              % (p['alvo_tipo'], p['alvo'], p['nome'],
+                 p['origem']))
+    if auditoria.get('mod'):
+        m = auditoria['mod']
+        print('.mod %s (%s, %d canais tracker, %d patterns): '
+              'tradutor sample->instrumento (%s)'
+              % (m['titulo'] or '(sem título)', m['assinatura'],
+                 m['canais_tracker'], m['patterns'],
+                 m['modo_sample']))
+        for d in m['decisoes']:
+            print('  sample %2d %-16s -> %-11s %s'
+                  % (d['sample'], d['nome'][:16], d['decisao'],
+                     d['motivo']))
     a = auditoria['alocacao']
     print('Título: %s | BPM %.2f | compasso %s'
           % (auditoria['titulo'], auditoria['midi']['bpm_usado'],
