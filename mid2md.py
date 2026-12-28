@@ -7730,12 +7730,16 @@ def _carregar_sample_programa(spec):
             ini += gens.get(4, 0) * 32768 + gens.get(0, 0)
             fim += gens.get(12, 0) * 32768 + gens.get(1, 0)
             # raiz real da zona: overridingRootKey (gen 58) manda
-            # sobre o shdr; coarse/fine tune (51/52) deslocam a
-            # afinação. Ignorar isso tocava o Impact Hit do
-            # Athrio 2 oitavas acima (raiz 84 lida como 60):
-            # 4x rápido, sem corpo, "muito silencioso".
+            # sobre o shdr; coarse/fine tune (51/52) são somados
+            # à altura tocada (fine -147 = toca 1,47 semitom
+            # abaixo), então a raiz efetiva p/ a fórmula
+            # nota-raiz é root - coarse - fine/100. Ignorar o
+            # root tocava o Impact Hit do Athrio 2 oitavas
+            # acima (raiz 84 lida como 60, "muito silencioso");
+            # somar o fine em vez de subtrair deixava o hit
+            # 2,94 semitons acima do tom ("fora de tom").
             raiz_zona = gens.get(58, r[40] or 60) \
-                + gens.get(51, 0) + gens.get(52, 0) / 100.0
+                - gens.get(51, 0) - gens.get(52, 0) / 100.0
             atenuacao_db = gens.get(48, 0) / 10.0
             zonas.append((ini, fim, taxa, raiz_zona,
                           atenuacao_db))

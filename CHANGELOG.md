@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **SF2 program-sample tuning sign**: coarse/fine tune are added
+  to the played pitch, so the effective root is
+  `root - coarse - fine/100`. Adding them instead played a real
+  Impact Hit (fine tune -147 cents) 2.94 semitones sharp —
+  audibly out of tune against the song. Validated against
+  FluidSynth rendering of the same SF2.
+
 ### Added
 
 - **FLAC guide support**: the audio guide (`--mp3`, now also
@@ -136,6 +145,15 @@ arquivo. O formato segue o
 projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
+
+### Corrigido
+
+- **Sinal da afinação de sample SF2 de programa**: afinação
+  grossa/fina é somada à altura tocada, então a raiz efetiva é
+  `raiz - grossa - fina/100`. Somar em vez de subtrair tocava um
+  Impact Hit real (afinação fina -147 cents) 2,94 semitons
+  acima — audivelmente fora de tom contra a música. Validado
+  contra a renderização do mesmo SF2 no FluidSynth.
 
 ### Adicionado
 
