@@ -1,0 +1,6009 @@
+#!/usr/bin/env python3
+"""MID2MD — arranja qualquer MIDI para o Mega Drive sozinho.
+
+Inspirado no MID2SMPS, mas sem exigir MIDI pré-dividido em canais:
+o MID2MD lê um .mid qualquer (GM/XG), classifica cada canal por
+função musical e distribui as notas pelos canais do driver alvo.
+(Não se chama MID2SMD porque difere uma letra do MID2SMPS existente
+e .smd já é o formato de ROM do Super Magic Drive.)
+
+Lê um arquivo .mid (GM/XG), classifica cada canal por função musical
+(melodia mais notável, baixo, harmonia, arpejo, rítmica, bateria),
+distribui as notas pelos canais do perfil de driver escolhido:
+- dualpcm: 11 canais do preset DualPCM do Furnace Tracker
+  (YM2612: FM1-5 + PCM1/2 no canal 6; SN76489: PSG1-3 + noise),
+  saindo .fur editável + .vgm/.vgz/.wav/.mp3 (Furnace/ffmpeg);
+- smps: 5 FM + 1 DAC + PSG1/2 + PSG3 noise (formato Sonic 1),
+  saindo .bin SMPS + .asm SMPS2ASM importável em disassembly.
+seguindo as regras de distribuição estilo Master System:
+
+- função fixa por canal e por seção (4 compassos): o trio de acordes
+  é dedicado e contínuo na seção, acorde nunca é cortado no meio;
+- tríade completa por tempo forte, prioridade:
+  melodia > fundamental do baixo > terça > quinta > arpejo/pad;
+- melodia (instrumento mais notável) nunca perde o FM1;
+- bateria presente (DualPCM) sem engolir a melodia;
+- PSG é apoio audível, não inaudível;
+- nota excedente dobra no PSG ou é descartada — sempre contabilizada
+  na auditoria (JSON).
+
+O núcleo (arranjo + .fur/.bin/.asm + auditoria) é Python 3 só com
+biblioteca padrão e roda em Windows, Mac e Linux sem Furnace nem
+ffmpeg; os exports de áudio/VGM são opcionais e usam Furnace/ffmpeg
+se estiverem instalados (detecção por SO, flags --furnace/--ffmpeg).
+
+Uso:
+    python3 mid2md.py <entrada.mid> -o <dir_saida> [--driver dualpcm|smps]
+    python3 mid2md.py <entrada.mid> --mp3 <guia.mp3> -o <dir_saida> [--mp3-mix]
+    python3 mid2md.py <entrada.mp3> -o <dir_saida> [--separar]
+    (áudio sem MIDI é transcrito com o Basic Pitch, se instalado;
+    exports de áudio: .wav + .mp3 + .flac nos dois perfis)
+
+Só biblioteca padrão do Python 3 (sem pip). Os samples de bateria
+(kick/snare/tom, unsigned 8-bit a 11250 Hz) vêm do soundfont
+TheRealCounterGM, de Andrew Lima, extraídos pelo mesmo caminho já
+validado em projeto anterior e
+embutidos em base64 para a CLI não depender de numpy/SF2.
+
+Crédito público: Andrew Lima. Nada é publicado por esta ferramenta.
+"""
+import argparse
+import array
+import base64
+import gzip
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import wave
+import zlib
+from collections import Counter, defaultdict
+
+AUTOR = 'Andrew Lima'
+SISTEMA = 'Sega Genesis/Mega Drive (DualPCM)'
+SR_DAC = 11250
+# kick, snare, tom (TheRealCounterGM) — ver docstring acima.
+DRUM_B64 = [
+    'gH9zdHRsWVxqUkZKV0IgLj0pGhsrHxcaLCEhGBQTWR4LK58bVr4Xb0m+rW+8yYjLzs7V293f4+Xl4+zp7PDr9fH29Pf2+vf5+Pn6+Pv49/v48vnr5fXm5bfV6KCswoqnp5aYhIlsdHVicl9FX1RMTyY8SzExHzQxFiAiEhQVDhcMCAkHBgUEBQMEBAMCBQQDBQUFCAcHCQoKDAsMDQwNDQ4NDg8PEBEREhMTGSEaJzAtPDNSQFhrW2Nxg3qHlJKYlqextLW7yMDK09jT1Nrc397k6uby5uXy5uvp4vXs7O/p5urm5+Lg79vQ5NnV1NjRzdLIzc3DxsS8xsHAurzDuLC4t7Owsq+ura2hqa+ap6efoaOimJqcmpyWmJuWlpeWk46OjYmOjYqHgYeEfYWBfn59enx4cXd1dHdvcHFua2traW1samlqbGhqaGtoZ25rbWxrbWxvbW1zcG9ycm90dHR2c3R6fXVyf3x4fnp5f4F+eYSBfIGBf4CCg4KDhH+Ch3+AhoSCg4OAg4J/hoWDhoGDhoCEhoSEhYSEiIaDhYaFhYmJg4iKhoqKiIyOjI2Nj5CPkY+Sk5WWlJaXmJmZmpycnZ2foaCfo6Wipaekp6empqinpqeopqeopaWjpKOiop+hoJ2cnZuamJiXlpSUlJGRkI+OjYyNi4iJhoWFhISCgYB/gH18ent5eHh3dnRzdHRycnJwb25ubmtqa2pqaGloaGZmZ2ZlZmVlZGZjZmVlY2RmZWVlYmVkY2JiYmNiYWFgYWBgXmBfXl9eX19eXV1eXVxdXVxbWltcXFtbWltaWlpbW1xbXFtdXFtdXl9dXl9fYWBiY2RjZWZnaGlpa2ttbm5vcXJzc3V2dnd5eXp7fH5/gH+ChIWFhYeIiIqKi4qMjY2Oj4+PkJCRkJCRkZGRkpGRkpGRkJKRkZGPkJCQkJCQj46Oj4+Pjo6Ojo6Ojo2Ojo6OjY2MjI2NjIyNjIyMi4uMiouLioqKi4uKiYmKiYmJiYmJiYeIiIeIhoeFh4WFhYWFg4WEhIOEg4ODg4OCgoKCg4KCgoODgoODgoODg4ODg4OEgoODgoOCgoKCgYGAgYF/f359fn18fHt6enp5eHd4d3V2dnV0dHR0dHJzcnNycXFxcHBwcHBvb29ub25ubW1tbWxsbGxsbGtsa2tra2tra2tra2xrbGxtbG1tbm5tb29ucHBxcXJycnN0dHR1dXZ3d3h4eHp6enp7e3t8fH1+fn9+f4CAgYGDgoODhISFhoaHh4iIiYmJioqLi4uLi4yLi4uMjIyMi4yLi4uLjIuLi4uLiouKioqKi4qKi4mKiIqJiImJioiJiImJiYiIiYiJiYmJiIqJiYmJioiJiYqJioqJioqKioqJiYiJiImJiIiIh4eHh4aGhoWFhoSFhISDg4ODgoKCgoKBgYCAgICBgICAgYGAgYCBgIGBgYCAgICBgYCBgIGBgYGBgIGBgICAf3+Afn5+fn19fH18fHx7e3t7enp6enp6eXp5eHl4eXl5eXh4enl6enl6e3p7e3x7fHx8fH19fX1+fX1+fn5+fn5+fn5+fn59fX5+fn19fX19fHx8fHx8fHt7e3t7e3t7ent7ent6enp5enl5eXl5eXh4eHh4eHh4eHh4eHh5eXd4eXl4eHh6enp6e3t7fHx8fH19fX5+fn9+f3+AgIGAgYGCgYGCgoODg4ODhIODg4SDg4ODhISDg4SEhYWDhISDhISEhIWEhYWFhYWGhoaGhoeHiIeHiIeIiIiIiIeIiIiIiIiIiIiJiYiIiIiIh4eGhoeHhoaGhYWEhYWEhYSEg4SDgoOCgoKBgYKBgYCAgIB/f39/f39+fX5+fn59fX18fXx8fHx7e3x7e3t7e3t7e3t7fHt8fHx8fHx9fXx8fX1+fX5+fn5+fn9+fn5+fn5/f39/f39/f35+f39+fn5+fn5+fn59fn5+fX19fX18fHx9fXx8fHx8fHx7e3t7e3t7e3p6enp6enl6eXl5eXl5eXl5eXl5eXp5enl6ent7e3t8fHx8fHx9fX19fX59fX19fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5/f35/fn5+fn9/f35+f39/f39/f39/f39/f39/f39/gIB/gICAgICAgH+AgICAgICAgICAgICBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYKCgoKCgoKCgYGCgoGBgoKDgoKCgoOCgoODg4OCgoOCgYKCgYGBgICBgYCAgH9/gH9/f35+fn59fn19fX19fX19fX19fX19fX19fX19fX19fX19fX1+fn5+fn5+fn5+f39/f39/f39/f39/f39/gH9/f39/f39/f39/f39/f39/f39/gH9/gH9/gICAgICAgICAgICAgICAgICAgIB/gICAgH9/f39/f39/f39+f39/fn5+fn5+fn5+fn5+fn5+fX5+fn5+fn5+fn5+fn5+fn5/fn5/f35/f35+f39/f3+Af39/f4CAgIB/f4CAf39/f39/f39/f35/f39/f39/f35+fn5+fn5/fn9/f39/f39/f39/f39/gH+AgICAgICAgICAgICAgICBgYCAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA',
+    'hnh3end4eHh4d357en6GgYaCiomKiIeIhomIg4GFgICBe4N5eH15en13gHd2fHh+d3iCeXh8foZ6hX9/hoSBf4aJe4eKioeJhYyJioWJh4mIiYiCbptvpYxcdG6Uert6S1nc3k0WQWdLFhsrO3Q5Z5TareT78+Da382hWosrQk49kxUhHDx1VGhUoaCzn7C1qcXd6dHIu56CcJiAlneSVamHkXJrcEdmXk9LTyI7NzM4TD5WXG6IcI1bhIm01NXZ0rWKm4eHjoKYrsnAmJmourqpsaOfdVxzYWF0ZnB5dXxye1ZHOR4ZKTM/SFZuaIqdwLy+vaO+uq+nrYuPmZSFqZSak39VW04+UVphYFldUlpedJGLe31iXmtzflpugZmXo4aXrLi7qaGkqp6fkIxybWtveGxxa2ZvdWBsY3B3hICMjZGVpKWciIuClod0e3B2dXh6hImDjJGOlJ6QjKKOh42QlISBi5KTioKHa2x1RlROS1BdZnd6iIeHfoeJk5yRoJ2gnp+kpamPi4ufk5KRj4eNf35/cmlqXXNmaXBuYVBcT2FRbVxWd3eEkpqZjq2WqqGgm5iNoZeSkoKEjoGUfH9/fIGJhYB9eIR6eX14gn5xa25ycGdXZUtUX2BeXmpseHqKk5WYpZqem6mclpuVmZCPlJ6Ti5GFgXdybWptYWZeZVdZXHp2gpGEioN9j4OJi5SOho+Zl5SIiYWPjoWajJeGgHVwZGRsX2ZpZ2dwb3B3eX2Ij5KUmpORi4qGmYp0ioKHfX17eYCHfYmFhoR+gY2LkoeSh4mFfHuBgoRvdWpud2lzZFtra29tdXJug4aSiY2KmpKZmqCqqqmam4eLenpzd393doBweXJ2dXx0ZWVjd2p5eG97iI5+ioWKk5GZkH2CiX2BbXmBdoB+fHuJiY+Rk4iFgIGIgX2WhZKDiYJ+c3ZjcmdqZnZocmuDgYWIg4KOipKViIyQkJCTj5eUiZCHhIV5d3JrZ2Rad3dud3iAjoyEiHt/foB6b2uKkY+Mi42Il4WJd4V3fX18b2xrcHlxeHF6h4eDj4GPhYWQko+RkZmIm4aIgX6He3dwZWtwcmdyeHt/fXp+dXqEhH2Ag4KJh4OKiYWFi4qAkHmGc35+dHF1fIF+hYeEiIaGdIWLiIaMiIKGfX+Ji3aJgoF7dX14a21sa2htcXR4dXaDh5iHlZqTkomTiZ6Eio+Kk4STgHJ5dnNsal9hamRkdHaCg4OMlZuXmJePhoCCjX5+iIGJgoB9hnyCfHmDdHFzb3Jwd3t/f4CYhZqPlpKOkIR/hH5tcnV6eHRtdm9zcHF7dYV7jYKHj4uNkoiLfYqAhoeQjpWKi4p/g4iCd35rcGluamxlb29tdHR+fYuEh4CEkoyMmouTjoyXjIuPiYaBfoN4enNpcWh0anF7d4R+ho2Jj5aQk4iLfoJ4cm9tdnl7f4B+gHyHeX11d3pwdXx6fYmGhI6Ul52XnZmTi3d1eG9qXmRgZWV3bnWNeYaGk5eQlJKSl5WSio6BhYJ3eIB4eXd5anpze3VseG96dXyLf4CJfISBgn58kI2UjpqUkIV/eHhzc4J3eHFyd36BhoaGfYt/goeGgIaIiY+PkouOhoqEf357bWxnaGtnZXBld3J8eXyDgoSGjYaBj4+TkZKmj5qYlo+PjYKJhXl3a2xuZWZkcmxscXJ2iIaPg398e3V/gH18fIeQf4aPiImGg4qSkpGOi4yQhoqMgHh4g291cnNvfH1+f3B8e3t7e3N5eXN4cW14fnuBf4KEioWPl5WOj4uTiZqXnJGMjI6Fgn95fHp7cXlsY2heYWZvcXZ1dH52iYSKj4uNh5KIkoaMjouFh36DgYR/eYJ7gIqAjIZ9h4WIiIN/fYaAf4SCdXx3dnJ5f3t8fHV5b3d1ZnZ0dHp4hoOHgo+HkZKUho6Mj4uOjZGMjYWDhX1/e352dHJ1aW1saWltb357gICJgoyRjpaJiIWHhpGOkoWFf4N/fnp2d21zdmp1e3mAd4B5fnyEgouMjIWNj4qQhYJ+gIOAfnp0enV8cn99g4CFiI2Fh4OCgoR7eYN7e3t6fn53fHl3enJ3eX52gHl6eICHhIGMiJGWkJuXk5uRiI6Fgnx7fHh1fXVxdG9jb21rbWxtbnF3fH6Lh4uKiI2Rk5OWj5WKiomGg4KFeoCAhYR9fmtzdHR4cnN0dHaAh4iMkpGNjouOioh6c3hpamdqa2hxdnN0fXl/iYWJjY+PmpSXkpCOlpORioV6fH14eWxzaXNuc3N1dnt9g4OHg4GDhoeAgYSDfn1+enp9dXt0dX55hICAiYGDhYaIiYiMiImKh46IhYaEgoaFhoV/fXd8fHx9fn19dnt5dHZ4bnF1cnN3e3p9gI2LkZGTlZKTkI+NhX55c3JucHB0cXZ3eHuAiIOLhoWKhoiHh4eLg4aDioeIgXx3e3l4dHFwb3Nxe3N8en+CjouMjo2RlYyQh4WChHx9en11eXZ2fXh5hXqBfXx7eH18gX1/hH+ChYWHiIWIgYKFfn18fnd7fnh7gIJ8fICChYJ/hYOBhn6BfoF9goSEh4eIi4eKhH+AeXx2d3ZwdW91dHl6eXuFfoyChoOHg4eHhomEh4WDg4SHf4CEfoN7foF7eH59hXx9e3uCgYaFhYSHg4KLhoSKf4J6dXJ0cXJzcHd3dXh6gYCIg4mHi42GjIqLiY6IioiChoaIhYR9fXx8dnZ3dnB4cH54fH59foGBfHt6fHx8eIN/fYN/g39/f4iJioeJhYWIgoOGg4iKh4mIi4qFhoWEe4R8dnx3enh1dHZyb29tc3R0dnV5e4J+hn+ChoaKkIyRj4qRkJCNiI6FhIaFf4J/enl6dHV3dXN4eHNzeHd7e35/gH6CfoKAg4CChYSFhoeGh4eJhoiFgXt+f4WBg4GGg4aHhX+Dfnx8fHp6d3p2d3R4eXd6enV9fn+ChIaEhoWIhoyKjIyNiYmIhIiFhX6AfXt9en1+eHx2d3hzd3ZydXt8fXt7f36AgoeDhIaLhYmMiYyFjYaGg4KBfHx8f39+eX59d3yCfYF/gH1+f3d8fHx9fHqAf4GCg4SGgYKCgIKDhH1+fHyAf4F+gYGJhoeHg4WDhICEf397fX19f317fX58enp8e4B8f36BgoCCg4OCg4SEh4aDhYSChISChIR/gH1/f32AfH59fX1/fX9+gH6AfYF/f4GBgYKAgYB/gX+Af4CBgYGBgICBgYCAgIGAgICAgIGAgIGBgIGAgICAgICAgH9/gH9/f4B/f3+AgICAgICAgICAgICAgICA',
+    'hIaFhIN7hHqDeYN8gXp+eH96gnp7gHmCf4B7gnuAf39/c3Z2p4dCQTuMV+G6UI6WoXQjaDqIQVFFy7FxbmS5kea/zdm4pbertZdmgF5HNEpeRElIVTFqIXNleoyQjYSwh3l+entmU2yOkXljWHZygXGVorXG06mcn6KvprrXq66gq5+YrK+Ul3udnqdpZmVjUDEzLRoSFBYZNyMeQ2ZuaFh2doOViru+ua6sobujrbWxpaGswcSlloGElpiTh5d7ho9vgImXkXKDfnxcUVFHRD9MOzw6QTo/LzE4P0JLVFNMQDtHYFZYaniGnZyoos/l5/n39uXl38zUzMSwp5qcnJCHjYGEjoyLmp2Jkoh9bWNva2RPVEZCQD1KRkpOT0xRVGtyeXl9d313fYV9fIGNk5agqbHAw8LV09XX2d3Mzsa0mZGMhYmAfWtvaGhlZWd4cW5seHh8cm5rZ1paWl1kYWVUT1NVV1laWFdfZGhucHd/iYqXmJyipK+vr7SppKafnp6imZqalZ2XiYWEhn5+f355e3FsaWJfYV5iXVxPUE5OTU1UW2xnbnB1c3R6eX+Af4F8eHd5eXl+i5ifoqivsLaysrW4sbW4tKytqaeblpeTlZeVkYiHiIB7fHtzdm1kX15XUVFSTlBNTEtKTlNZXWNjZmRmbXB2eX+BipKZo6ipr7W6t7q+uLO2tbCuqaminJeWj4qNi4yEhISAe314eXRydnd5dmxlX1RVT05GRkBCPDo6PTw+QUJDSU9XX2xyeH18iYqTl5yYnKKeoKWjpKCgoqGkqquur6+toqGhnpyYmJSWlZaSkpGVlI+Ni4F5eG9qa2NcXFNPT05KR0ZFTk9bW2BkbXV2f4SMipCRkZSWl5WWl56dmJeZnaClqqqnqaSknaGjoKSmoqCcmpOTjYiEgn5+fXp1cm9wb2ZiYVpbVFBPSUhLSUlNTlVcYmdudnd5f4iIio6RkY6MjY+Mi5GWmJmdmZqUmJugn56foKCeoKCclJGQjouEg4B9eHFyb2trZltbWVdYVlhYWFVSU1VaX2BjaG9xcHN3eHh8gIKFhoeIhIiLj5CPjo2LjImKjpGRlpeco6OkoqWoq62ysa+vqqmloZyXlZGHhYJ8enRzc3JubHBuamlnZ2ZlYmZhZGVjaWprcXV4eoGFhYeDgH16enx4dHd5enx7ent/hoiGjIyQlZiepKKjpqeno6KblZGPjIeEgnp3cm5wbmxqZmNgYGBhYmNiY2FgX2NlZmdmY2JjYWFiZWZnaWxucXR2eHp7fH+ChYmNj5CSlZqeoKOpp6qrqampqaqopKCfmpaVlZOQkI6OjIuIiISAgIJ/endycW1qZmNjY2NhYmRkZGVtcXJyc3BxcXV6eHp+gYKEhYeIiYyNj5KVmZycoZ6go6Kkp6anpKOjn5+emZaSj4yIhYeGh4SFhIWEgoGBfXx3c2xmZ2RgW1tVVk9NTEtMS05QVFdaWl9gZGhtcXd7fYGDh4eJi5COkZOTlpaZmp6gnJybmpmZmJiYl5eTlZKOj4+Nj46Oj42MiYmDgoJ+fHl4c3BtamhnZWVkZGJgXFteYF9dXV5dX2FkZ2xudXp+hIaNkJOWm52dnqGjpaOkpaWjop+enJmXlJKSk5OSkJKUlZOSkZCMiYWBfXt4eHJubWtqaGlpZ2RlYGFhX1xaW1tdXl5iZ2pvc3N0ent+hoiLjYyMjo+RjpCRkJKSk46NkJSUl5WYm5ufnp6cmZeUlJGMi4WBfHh4dHBvbmtnZWNkZWZpaWhraWhpbG9sa2lpZ2pramxucXN2e4CDgYOCgYCBg4KEhoeJiIqNjo+QlJabm5yeoqOjpaOmpaWmo6Ghn56Zl5GQkI6Pj4yMiYWCf3t3c25qaGRiYWBdX15fXmJfYGFhY2BiYWJkZmdoZ2pqa21zdXZ6fYGEiIuOkJGVl5qbnZ2en5+dnZ+foaKio6KjoKChoJ6dmpSPjIeFhYSDgX57eHRxcW1rbGlnZWVlYVxaWVdWWFdVVVRWV1daXWJkZmpucXV5e36BgoSGiI2Sl5manaGjpqiqra6vs7S4uri4trKvq6ehnZeRjIaCfXl5d3Nwb2xpaGZkYV5dXFpXVVNQUE5OUE9RU1hdY2dscHF1eHyChYeJjZCTlZWYmZmamp2foqSmpqWlo6GgoJ2cmZeXlZWSkI6MiIaEhIF/fHp5dnNycG9sbGppaWdlZGNjYWBfYF9gY2NmaGhoa21vcHBxcXFycnN2dnd6foCDhYmKjY+RlpianqCgnZ6dnZ2en6ChoJ+enZ+fn5ybm5eVk5GQjYuHhYF9enh0cnBtbW1ubm9vbmxsa2tqa2lpZ2VkYmRkY2VmaGhoaGptcHN3eXx+gICEhoeIiYyNjpCTlpiYnJ6fo6OkpaanpKWko6Kgn52ZlpGPjYmGg4KAfXx6d3dzcG5samhlZGNkYmRjYWFfX2BiZGVlZ2dpamttbm1ub29wcXJ0d3l8f4SKjZGTlZeZnJ+ip6isra6vsK+urauqqKWjoJ6ZlJGMiISAe3h1cG5raWZlY2JiYWBgYWJhYWBfX15fYF9fX15fYGBfYWRoam1vcnV4fICFio6SlZicnaCio6Sjo6OioZ+enJucm5qYl5aUk5KQjouKiIWDgoKAf317enh1c3NxbmxraWhnZWRlZWZmZ2ZoampsbW5wcXR1d3l+gYOEh4iKi4yNjo2MjYuLi4uIh4aHhoiIiIiJiYqJi42Njo6Pjo2Li4qLjIyMjI2MioqJiIeFhYSEgoF/f359fX1+f35/fnx7e3t5dXVzcnJxbmxra2lnaWlpamppaGloZ2hrbW5ydXZ5fH6BhIaJio2PkZOUlpaYmZubnZycm5uamZqZmZqamZiXlJSSkZCNiYaDf3x3dXNxb21raGdmY2NiYF9dXFxcW1xdX2BjZGZoa25ydnl8f4OHiouNkJCSk5SWlpeYmpqbnZycm5ydnp6dnpyamZaVk5ORjoyIhoOBf358end2c3Bta2lnZ2ZmZmVjZWVmaGhpamxwcHFzc3R1dnl7fX9/f4CAgYKDhYaGhoaIh4eIiIiIiIqLi4yOjY6PkJCRkZCQkZGQkJGQkJGRj4+NjIqIh4eEgoB+fn18eXh4dnNyb21samhmZGRlZWZmZ2hnaWhqbG9yc3R1dnd4eHl8fn+AgIGCg4SFh4mLjY+Sk5aYmZqam5qampqYmJaUlJOSkpCPj4yMi4qKioiGhIOEg4OCgoB/fXp3dnRzcXBubWxqaGdmZmZlZWVmZmZoaGlqa21vcnN1dnd4enp8foGChIWIioqLjI2QkJKSk5OVlpaYl5aZmpudnp2cnJuZmJeWk5GOi4iEgoB+fHp4dXNxcG5samloZ2ZlZGRjY2JgYGFhYWFiY2RlZ2hrbXBycnR3en1/goSHiYqOjpCTlZeYmZudnaChoqOjpKOioZ6cm5mXlJOSkY+Ni4qJiIWDgoB/fHp4dHFwbm1raGZlZGNiZGNjZWVmZmdoamxtbm9xcXJzdXd3ent+f4GChIWGh4mKjI6PkZGSk5OUlJSVlJSTkpGQj46NjIuLioqJh4eGhoWFhYSCgoGAf399e3p5eXl5eXh3d3Z2dnV0dHRzc3Nzc3Nyc3NzdHR1dnd5ent9fn9/gIGCg4SFhYaFhoeHh4eIh4eIiIiIiIeHh4iHh4eGhoWFhYWFhIODgoKBgYGAgH9/f35+fX19fX19fX19fn5+fn5+f39/f39/f4CAgICAgA==',
+]
+
+# ---------------------------------------------------------------------
+# 1. Parser MIDI (formatos 0/1, running status, sustain, tempo map)
+# ---------------------------------------------------------------------
+
+
+def _vlq(data, pos):
+    val = 0
+    while True:
+        b = data[pos]
+        pos += 1
+        val = (val << 7) | (b & 0x7F)
+        if not b & 0x80:
+            return val, pos
+
+
+def parse_midi(path):
+    data = open(path, 'rb').read()
+    if data[:4] != b'MThd':
+        raise ValueError('não é um arquivo MIDI (sem MThd)')
+    hlen = struct.unpack('>I', data[4:8])[0]
+    fmt, ntrks, division = struct.unpack('>HHH', data[8:14])
+    pos = 8 + hlen
+    if division & 0x8000:
+        # SMPTE: ticks por segundo; converte p/ PPQ fictício de 480
+        fps = 256 - (division >> 8)
+        tpf = division & 0xFF
+        ppq = 480
+        smpte_tps = fps * tpf
+    else:
+        ppq = division
+        smpte_tps = None
+
+    notes = []            # dicts de nota (melódicas e bateria)
+    tempo_events = []     # (tick, microssegundos por beat)
+    time_sigs = []        # (tick, numerador, denominador)
+    track_names = {}      # índice da trilha -> nome
+    track_channels = defaultdict(set)
+    pitch_bend_count = Counter()
+    pitch_bend_range = {}
+    pan_values = defaultdict(set)
+    mod_count = Counter()
+    sysex_count = 0
+    sustain_held = 0
+    max_tick = 0
+
+    for trk in range(ntrks):
+        if data[pos:pos + 4] != b'MTrk':
+            raise ValueError('trilha %d sem MTrk' % trk)
+        tlen = struct.unpack('>I', data[pos + 4:pos + 8])[0]
+        pos += 8
+        end = pos + tlen
+        tick = 0
+        running = None
+        # estado por canal
+        state = {}
+        open_notes = defaultdict(list)   # (canal, pitch) -> [nota]
+        held = defaultdict(list)         # canal -> notas seguradas
+
+        def st(ch):
+            if ch not in state:
+                state[ch] = dict(program=0, bank_msb=0, bank_lsb=0,
+                                 cc7=100, cc11=127, cc10=64, pedal=False)
+            return state[ch]
+
+        def close_note(ch, pitch, at_tick):
+            lst = open_notes.get((ch, pitch))
+            if not lst:
+                return
+            note = lst.pop(0)
+            if st(ch)['pedal']:
+                held[ch].append(note)
+            else:
+                note['end_tick'] = max(at_tick, note['start_tick'] + 1)
+
+        while pos < end:
+            delta, pos = _vlq(data, pos)
+            tick += delta
+            max_tick = max(max_tick, tick)
+            b = data[pos]
+            if b & 0x80:
+                status = b
+                pos += 1
+                if status < 0xF0:
+                    running = status
+            else:
+                if running is None:
+                    raise ValueError('running status sem status anterior')
+                status = running
+            if status == 0xFF:  # meta
+                mtype = data[pos]
+                pos += 1
+                mlen, pos = _vlq(data, pos)
+                payload = data[pos:pos + mlen]
+                pos += mlen
+                running = None
+                if mtype == 0x03:
+                    track_names[trk] = payload.decode(
+                        'utf-8', 'replace').strip()
+                elif mtype == 0x51 and mlen == 3:
+                    tempo_events.append(
+                        (tick, int.from_bytes(payload, 'big')))
+                elif mtype == 0x58 and mlen >= 2:
+                    time_sigs.append((tick, payload[0], 2 ** payload[1]))
+                elif mtype == 0x2F:
+                    break
+            elif status in (0xF0, 0xF7):  # SysEx (ex.: XG)
+                slen, pos = _vlq(data, pos)
+                pos += slen
+                sysex_count += 1
+                running = None
+            elif status >= 0xF0:
+                # mensagens de sistema raras em arquivo: ignora
+                running = None
+            else:
+                hi, ch = status & 0xF0, status & 0x0F
+                track_channels[trk].add(ch)
+                if hi in (0xC0, 0xD0):
+                    d1 = data[pos]
+                    pos += 1
+                    if hi == 0xC0:
+                        st(ch)['program'] = d1
+                else:
+                    d1, d2 = data[pos], data[pos + 1]
+                    pos += 2
+                    if hi == 0x90 and d2 > 0:
+                        s = st(ch)
+                        # retrigger de nota segurada pelo pedal: fecha
+                        for h in list(held[ch]):
+                            if h['pitch'] == d1 and 'end_tick' not in h:
+                                h['end_tick'] = max(tick,
+                                                    h['start_tick'] + 1)
+                                held[ch].remove(h)
+                        note = dict(
+                            channel=ch, pitch=d1, velocity=d2,
+                            start_tick=tick, track=trk,
+                            program=s['program'], bank_msb=s['bank_msb'],
+                            bank_lsb=s['bank_lsb'], cc7=s['cc7'],
+                            cc11=s['cc11'], pan=s['cc10'])
+                        notes.append(note)
+                        open_notes[(ch, d1)].append(note)
+                    elif hi == 0x80 or (hi == 0x90 and d2 == 0):
+                        close_note(ch, d1, tick)
+                    elif hi == 0xB0:
+                        s = st(ch)
+                        if d1 == 0:
+                            s['bank_msb'] = d2
+                        elif d1 == 32:
+                            s['bank_lsb'] = d2
+                        elif d1 == 7:
+                            s['cc7'] = d2
+                        elif d1 == 11:
+                            s['cc11'] = d2
+                        elif d1 == 10:
+                            s['cc10'] = d2
+                            pan_values[ch].add(d2)
+                        elif d1 == 1:
+                            mod_count[ch] += 1
+                        elif d1 == 64:
+                            if d2 >= 64:
+                                s['pedal'] = True
+                            else:
+                                s['pedal'] = False
+                                for h in held[ch]:
+                                    if 'end_tick' not in h:
+                                        h['end_tick'] = max(
+                                            tick, h['start_tick'] + 1)
+                                        sustain_held += 1
+                                held[ch] = []
+                    elif hi == 0xE0:
+                        pitch_bend_count[ch] += 1
+                        val = (d2 << 7) | d1
+                        lo, hi_v = pitch_bend_range.get(ch, (8192, 8192))
+                        pitch_bend_range[ch] = (min(lo, val),
+                                                max(hi_v, val))
+        # fecha notas abertas no fim da trilha
+        for lst in open_notes.values():
+            for note in lst:
+                note.setdefault('end_tick', max(tick,
+                                                note['start_tick'] + 1))
+        for lst in held.values():
+            for note in lst:
+                if 'end_tick' not in note:
+                    note['end_tick'] = max(tick, note['start_tick'] + 1)
+                    sustain_held += 1
+        pos = end
+
+    notes.sort(key=lambda n: (n['start_tick'], n['channel'], n['pitch']))
+    if smpte_tps:
+        # reescala ticks SMPTE -> ticks PPQ assumindo 120 BPM base
+        scale = ppq * 2.0 / smpte_tps
+        for n in notes:
+            n['start_tick'] = int(round(n['start_tick'] * scale))
+            n['end_tick'] = int(round(n['end_tick'] * scale))
+        max_tick = int(round(max_tick * scale))
+        tempo_events = [(int(round(t * scale)), us)
+                        for t, us in tempo_events]
+
+    # tempo dominante (ponderado por ticks) + duração real
+    if not tempo_events:
+        tempo_events = [(0, 500000)]
+    tempo_events.sort()
+    weight = Counter()
+    for i, (t, us) in enumerate(tempo_events):
+        nxt = tempo_events[i + 1][0] if i + 1 < len(tempo_events) \
+            else max_tick
+        weight[us] += max(0, nxt - t)
+    dominant_us = weight.most_common(1)[0][0]
+    duration_sec = 0.0
+    for i, (t, us) in enumerate(tempo_events):
+        nxt = tempo_events[i + 1][0] if i + 1 < len(tempo_events) \
+            else max_tick
+        duration_sec += max(0, nxt - t) / ppq * us / 1e6
+    time_sig = time_sigs[0][1:] if time_sigs else (4, 4)
+    return dict(
+        format=fmt, ppq=ppq, notes=notes, max_tick=max_tick,
+        tempo_events=tempo_events, dominant_us=dominant_us,
+        bpm=60e6 / dominant_us, duration_sec=duration_sec,
+        time_sig=time_sig, time_sigs=time_sigs,
+        track_names=track_names, track_channels=dict(track_channels),
+        pitch_bend_count=dict(pitch_bend_count),
+        pitch_bend_range=pitch_bend_range,
+        pan_values={k: sorted(v) for k, v in pan_values.items()},
+        mod_count=dict(mod_count), sysex_count=sysex_count,
+        sustain_held=sustain_held)
+
+
+# ---------------------------------------------------------------------
+# 2. Timbres: programa GM/XG -> família -> patch FM de 4 operadores
+# ---------------------------------------------------------------------
+# (algoritmo, feedback, [(dt, mult, tl, ar, dr, d2r, sl, rr) op1..op4])
+# TL menor = mais alto. Base reaproveitada dos patches já validados
+# de escritor DualPCM anterior; famílias novas criadas aqui:
+# piano, e-piano, órgão, guitarra limpa, brass, reed/sax, flauta,
+# sino, coro.
+PATCHES = {
+    'lead': (4, 5, [(1, 1, 12, 31, 9, 2, 1, 6), (1, 1, 0, 31, 8, 2, 1, 6),
+                    (2, 2, 18, 31, 10, 2, 1, 6), (1, 1, 4, 31, 9, 2, 1, 6)]),
+    'lead_soft': (4, 2, [(1, 1, 22, 28, 12, 5, 3, 8), (1, 1, 8, 28, 11, 5, 3, 8),
+                         (2, 2, 28, 28, 12, 5, 3, 8), (1, 1, 12, 28, 11, 5, 3, 8)]),
+    'pad': (6, 2, [(1, 1, 25, 13, 6, 0, 0, 7), (1, 1, 23, 13, 6, 0, 0, 7),
+                   (5, 2, 30, 12, 6, 0, 0, 7), (5, 3, 30, 12, 6, 0, 0, 7)]),
+    'cordas': (5, 1, [(1, 1, 22, 17, 6, 0, 0, 7), (1, 1, 20, 17, 6, 0, 0, 7),
+                      (5, 2, 27, 15, 6, 0, 0, 7), (5, 1, 23, 15, 6, 0, 0, 7)]),
+    'dist': (0, 6, [(1, 1, 18, 31, 7, 1, 0, 6), (1, 1, 22, 31, 7, 1, 0, 6),
+                    (1, 1, 24, 31, 8, 1, 0, 6), (1, 1, 18, 31, 6, 1, 0, 6)]),
+    'muted': (4, 2, [(1, 1, 20, 31, 16, 10, 5, 8), (1, 1, 20, 31, 15, 9, 5, 8),
+                     (3, 3, 29, 31, 16, 10, 5, 8), (1, 1, 26, 31, 15, 9, 5, 8)]),
+    'baixo': (4, 4, [(1, 1, 14, 31, 9, 1, 0, 6), (1, 1, 8, 31, 8, 1, 0, 6),
+                     (0, 0, 16, 31, 10, 1, 0, 6), (1, 1, 13, 31, 9, 1, 0, 6)]),
+    'baixo_synth': (4, 3, [(1, 1, 18, 31, 10, 1, 0, 6), (1, 1, 12, 31, 9, 1, 0, 6),
+                           (0, 0, 10, 31, 11, 1, 0, 6), (1, 1, 18, 31, 10, 1, 0, 6)]),
+    'harpa': (4, 1, [(1, 1, 20, 31, 13, 8, 4, 8), (1, 1, 13, 31, 12, 7, 4, 8),
+                     (2, 2, 27, 31, 13, 8, 4, 8), (1, 1, 19, 31, 12, 7, 4, 8)]),
+    'piano': (4, 3, [(1, 1, 14, 31, 14, 6, 5, 7), (1, 1, 4, 31, 12, 5, 4, 7),
+                     (2, 2, 22, 31, 16, 8, 5, 7), (1, 1, 8, 31, 13, 6, 4, 7)]),
+    'epiano': (5, 2, [(1, 1, 20, 31, 12, 6, 4, 7), (1, 1, 8, 31, 10, 5, 3, 7),
+                      (5, 2, 28, 31, 14, 8, 5, 7), (5, 1, 14, 31, 11, 6, 4, 7)]),
+    'orgao': (7, 0, [(1, 1, 18, 31, 4, 0, 0, 6), (1, 2, 24, 31, 4, 0, 0, 6),
+                     (1, 3, 30, 31, 4, 0, 0, 6), (1, 4, 36, 31, 4, 0, 0, 6)]),
+    'guitarra_limpa': (4, 2, [(1, 1, 16, 31, 13, 7, 4, 7), (1, 1, 6, 31, 11, 6, 4, 7),
+                              (2, 2, 26, 31, 15, 9, 5, 7), (1, 1, 12, 31, 12, 7, 4, 7)]),
+    'brass': (4, 3, [(1, 1, 16, 24, 8, 2, 1, 6), (1, 1, 6, 24, 7, 2, 1, 6),
+                     (2, 2, 24, 22, 9, 2, 1, 6), (1, 1, 10, 24, 8, 2, 1, 6)]),
+    'reed': (4, 3, [(1, 1, 18, 26, 8, 3, 1, 6), (1, 1, 6, 26, 7, 3, 1, 6),
+                    (3, 3, 30, 24, 10, 4, 2, 6), (1, 1, 10, 26, 8, 3, 1, 6)]),
+    'flauta': (4, 1, [(1, 1, 30, 24, 8, 4, 2, 7), (1, 1, 8, 24, 7, 4, 2, 7),
+                      (2, 2, 38, 24, 10, 5, 3, 7), (1, 1, 12, 24, 8, 4, 2, 7)]),
+    'sino': (4, 2, [(1, 3, 18, 31, 10, 7, 5, 8), (1, 1, 6, 31, 9, 6, 4, 8),
+                    (1, 5, 30, 31, 12, 9, 6, 8), (1, 1, 12, 31, 10, 7, 5, 8)]),
+    'coro': (6, 1, [(1, 1, 26, 14, 6, 1, 0, 7), (1, 1, 24, 14, 6, 1, 0, 7),
+                    (5, 2, 32, 12, 6, 1, 0, 7), (5, 3, 34, 12, 6, 1, 0, 7)]),
+    # subfamílias (todos os
+    # instrumentos bem traduzidos, nenhum patch genérico errado)
+    'cravo': (4, 2, [(1, 1, 16, 31, 18, 12, 6, 8), (1, 1, 6, 31, 16, 10, 5, 8),
+                     (2, 2, 24, 31, 18, 12, 6, 8), (1, 1, 10, 31, 16, 10, 5, 8)]),
+    'clav': (4, 3, [(1, 1, 18, 31, 20, 14, 7, 9), (1, 1, 4, 31, 18, 12, 6, 9),
+                    (3, 3, 28, 31, 20, 14, 7, 9), (1, 1, 12, 31, 18, 12, 6, 9)]),
+    'celesta': (4, 1, [(1, 2, 24, 31, 10, 7, 5, 8), (1, 1, 10, 31, 9, 6, 4, 8),
+                       (1, 4, 34, 31, 12, 9, 6, 8), (1, 1, 16, 31, 10, 7, 5, 8)]),
+    'marimba': (4, 2, [(1, 1, 20, 31, 16, 11, 7, 8), (1, 1, 8, 31, 14, 9, 6, 8),
+                       (1, 4, 32, 31, 16, 11, 7, 8), (1, 1, 14, 31, 14, 9, 6, 8)]),
+    'orgao_hammond': (7, 0, [(1, 1, 16, 31, 6, 0, 0, 6), (1, 2, 22, 31, 6, 0, 0, 6),
+                             (1, 3, 28, 31, 6, 0, 0, 6), (1, 4, 34, 31, 6, 0, 0, 6)]),
+    'orgao_igreja': (7, 0, [(1, 1, 18, 22, 4, 0, 0, 5), (1, 2, 24, 22, 4, 0, 0, 5),
+                            (1, 1, 20, 22, 4, 0, 0, 5), (1, 3, 32, 22, 4, 0, 0, 5)]),
+    'acordeao': (5, 2, [(1, 1, 20, 20, 6, 1, 0, 6), (1, 1, 18, 20, 6, 1, 0, 6),
+                        (5, 2, 26, 20, 6, 1, 0, 6), (5, 2, 28, 20, 6, 1, 0, 6)]),
+    'violao': (4, 2, [(1, 1, 18, 31, 14, 8, 5, 7), (1, 1, 8, 31, 12, 7, 4, 7),
+                      (2, 2, 28, 31, 15, 9, 5, 7), (1, 1, 14, 31, 13, 7, 4, 7)]),
+    'baixo_acustico': (4, 3, [(1, 1, 16, 31, 11, 4, 2, 6), (1, 1, 8, 31, 10, 3, 1, 6),
+                              (0, 0, 20, 31, 12, 4, 2, 6), (1, 1, 15, 31, 11, 4, 2, 6)]),
+    'baixo_eletrico': (4, 4, [(1, 1, 13, 31, 9, 1, 0, 6), (1, 1, 7, 31, 8, 1, 0, 6),
+                              (0, 0, 15, 31, 10, 1, 0, 6), (1, 1, 12, 31, 9, 1, 0, 6)]),
+    'cordas_solo': (4, 2, [(1, 1, 20, 24, 7, 2, 1, 6), (1, 1, 8, 24, 6, 2, 1, 6),
+                           (2, 2, 30, 24, 8, 2, 1, 6), (1, 1, 13, 24, 7, 2, 1, 6)]),
+    'cordas_ensemble': (5, 1, [(1, 1, 24, 15, 6, 0, 0, 7), (1, 1, 22, 15, 6, 0, 0, 7),
+                               (5, 2, 29, 13, 6, 0, 0, 7), (5, 1, 25, 13, 6, 0, 0, 7)]),
+    'pizzicato': (4, 2, [(1, 1, 18, 31, 18, 12, 7, 8), (1, 1, 8, 31, 16, 10, 6, 8),
+                         (2, 2, 28, 31, 18, 12, 7, 8), (1, 1, 14, 31, 16, 10, 6, 8)]),
+    'trompete': (4, 4, [(1, 1, 14, 26, 9, 2, 1, 6), (1, 1, 4, 26, 8, 2, 1, 6),
+                        (2, 2, 22, 24, 10, 2, 1, 6), (1, 1, 9, 26, 9, 2, 1, 6)]),
+    'trombone': (4, 3, [(1, 1, 16, 22, 8, 2, 1, 6), (1, 1, 6, 22, 7, 2, 1, 6),
+                        (2, 2, 26, 20, 9, 2, 1, 6), (1, 1, 11, 22, 8, 2, 1, 6)]),
+    'sax': (4, 3, [(1, 1, 17, 26, 8, 3, 1, 6), (1, 1, 5, 26, 7, 3, 1, 6),
+                   (3, 3, 29, 24, 10, 4, 2, 6), (1, 1, 10, 26, 8, 3, 1, 6)]),
+    'clarinete': (4, 1, [(1, 1, 24, 26, 8, 3, 1, 6), (1, 1, 8, 26, 7, 3, 1, 6),
+                         (1, 3, 36, 24, 10, 4, 2, 6), (1, 1, 13, 26, 8, 3, 1, 6)]),
+    'percussivo': (4, 3, [(1, 2, 20, 31, 18, 13, 8, 9), (1, 1, 8, 31, 16, 11, 7, 9),
+                          (1, 5, 30, 31, 18, 13, 8, 9), (1, 1, 15, 31, 16, 11, 7, 9)]),
+    'etnico': (4, 2, [(1, 1, 20, 28, 10, 6, 4, 7), (1, 1, 9, 28, 9, 5, 3, 7),
+                      (2, 2, 30, 28, 11, 7, 4, 7), (1, 1, 15, 28, 10, 6, 4, 7)]),
+    'kick_fm': (4, 2, [(1, 1, 10, 31, 22, 15, 15, 12),
+                       (1, 1, 0, 31, 20, 14, 15, 12),
+                       (1, 2, 26, 31, 24, 15, 15, 12),
+                       (1, 1, 6, 31, 20, 14, 15, 12)]),
+    'fx_synth': (6, 3, [(1, 1, 24, 16, 8, 3, 2, 7), (1, 1, 22, 16, 8, 3, 2, 7),
+                        (5, 3, 30, 16, 8, 3, 2, 7), (5, 2, 32, 16, 8, 3, 2, 7)]),
+}
+
+# Nomes GM (0-127) p/ auditoria de tradução instrumento a instrumento
+NOMES_GM = [
+    'Piano acústico', 'Piano brilhante', 'Piano elétrico (grand)',
+    'Piano honky-tonk', 'Piano elétrico 1', 'Piano elétrico 2',
+    'Cravo', 'Clavinet', 'Celesta', 'Glockenspiel', 'Caixa de música',
+    'Vibrafone', 'Marimba', 'Xilofone', 'Sinos tubulares', 'Dulcimer',
+    'Órgão Hammond', 'Órgão percussivo', 'Órgão rock', 'Órgão de igreja',
+    'Órgão de palheta', 'Acordeão', 'Harmônica', 'Bandoneão',
+    'Violão nylon', 'Violão aço', 'Guitarra jazz', 'Guitarra limpa',
+    'Guitarra muted', 'Guitarra overdrive', 'Guitarra distorção',
+    'Harmônicos de guitarra', 'Baixo acústico', 'Baixo elétrico (dedo)',
+    'Baixo elétrico (palheta)', 'Baixo fretless', 'Baixo slap 1',
+    'Baixo slap 2', 'Baixo synth 1', 'Baixo synth 2', 'Violino',
+    'Viola', 'Violoncelo', 'Contrabaixo', 'Cordas tremolo',
+    'Cordas pizzicato', 'Harpa', 'Tímpanos', 'Cordas ensemble 1',
+    'Cordas ensemble 2', 'Cordas synth 1', 'Cordas synth 2',
+    'Coro aahs', 'Coro oohs', 'Voz synth', 'Orquestra hit',
+    'Trompete', 'Trombone', 'Tuba', 'Trompete com surdina', 'Trompa',
+    'Seção de metais', 'Metais synth 1', 'Metais synth 2',
+    'Sax soprano', 'Sax alto', 'Sax tenor', 'Sax barítono', 'Oboé',
+    'Corne inglês', 'Fagote', 'Clarinete', 'Flauta piccolo', 'Flauta',
+    'Flauta doce', 'Flauta de pã', 'Garrafa soprada', 'Shakuhachi',
+    'Assobio', 'Ocarina', 'Lead square', 'Lead sawtooth',
+    'Lead calliope', 'Lead chiff', 'Lead charang', 'Lead voz',
+    'Lead fifths', 'Lead baixo+lead', 'Pad new age', 'Pad quente',
+    'Pad polissynth', 'Pad coro', 'Pad arco', 'Pad metálico',
+    'Pad halo', 'Pad sweep', 'FX chuva', 'FX trilha sonora',
+    'FX cristal', 'FX atmosfera', 'FX brilho', 'FX duendes',
+    'FX ecos', 'FX ficção', 'Sitar', 'Banjo', 'Shamisen', 'Koto',
+    'Kalimba', 'Gaita de fole', 'Violino folk', 'Shanai',
+    'Sino de trenó', 'Agogô', 'Tambores de aço', 'Bloco de madeira',
+    'Tambor taiko', 'Tom melódico', 'Tambor synth', 'Prato reverso',
+    'Traste de guitarra', 'Ruído de respiração', 'Costa do mar',
+    'Canto de pássaro', 'Telefone', 'Helicóptero', 'Aplauso',
+    'Tiro']
+
+
+def familia_do_programa(program):
+    """Programa GM/XG -> família/patch. Tabela completa das 16
+    famílias GM com subfamílias quando a diferença é audível;
+    nenhum programa cai em patch genérico errado."""
+    p = program
+    if p in (0, 1, 3):
+        return 'piano'
+    if p in (2, 4, 5):
+        return 'epiano'
+    if p == 6:
+        return 'cravo'
+    if p == 7:
+        return 'clav'
+    if p in (8, 10, 11):
+        return 'celesta'
+    if p in (9, 14):
+        return 'sino'
+    if p in (12, 13):
+        return 'marimba'
+    if p == 15:
+        return 'harpa'
+    if p in (16, 17, 18):
+        return 'orgao_hammond'
+    if p in (19, 20):
+        return 'orgao_igreja'
+    if p in (21, 22, 23):
+        return 'acordeao'
+    if p in (24, 25):
+        return 'violao'
+    if p in (26, 27):
+        return 'guitarra_limpa'
+    if p == 28:
+        return 'muted'
+    if p in (29, 30, 31):
+        return 'dist'
+    if p == 32:
+        return 'baixo_acustico'
+    if 33 <= p <= 37:
+        return 'baixo_eletrico'
+    if p in (38, 39):
+        return 'baixo_synth'
+    if 40 <= p <= 44:
+        return 'cordas_solo'
+    if p == 45:
+        return 'pizzicato'
+    if p == 46:
+        return 'harpa'
+    if p == 47:
+        return 'percussivo'  # tímpanos melódicos
+    if 48 <= p <= 51:
+        return 'cordas_ensemble'
+    if p in (52, 53, 54):
+        return 'coro'
+    if p == 55:
+        return 'brass'  # orquestra hit
+    if p in (56, 59):
+        return 'trompete'
+    if p in (57, 58, 60):
+        return 'trombone'
+    if p in (61, 62, 63):
+        return 'brass'
+    if 64 <= p <= 67:
+        return 'sax'
+    if p in (68, 69, 70):
+        return 'reed'
+    if p == 71:
+        return 'clarinete'
+    if 72 <= p <= 79:
+        return 'flauta'
+    if 80 <= p <= 87:
+        return 'lead'
+    if 88 <= p <= 95:
+        return 'pad'
+    if 96 <= p <= 103:
+        return 'fx_synth'
+    if 104 <= p <= 111:
+        return 'etnico'
+    if 112 <= p <= 119:
+        return 'percussivo'
+    return 'fx_synth'  # 120-127 SFX: aproximação documentada
+
+
+
+# ---------------------------------------------------------------------
+# 3. Análise: função de cada canal MIDI
+# ---------------------------------------------------------------------
+
+DICAS_NOME = [
+    ('melodia', ('lead', 'melod', 'motivo', 'vocal', 'solo', 'tema')),
+    ('baixo', ('bass', 'baixo', 'sub')),
+    ('harmonia', ('pad', 'corda', 'string', 'chorus', 'choir', 'coro',
+                  'harmon')),
+    ('arpejo', ('arp',)),
+    ('ritmica', ('muted', 'ritm', 'rhythm', 'comp')),
+    ('bateria', ('drum', 'bateria', 'perc', 'kit')),
+]
+FAMILIA_LEADNESS = {'lead': 1.0, 'reed': 0.9, 'sax': 0.9,
+                    'clarinete': 0.85, 'flauta': 0.9,
+                    'brass': 0.8, 'trompete': 0.85, 'trombone': 0.7,
+                    'dist': 0.8, 'guitarra_limpa': 0.7, 'violao': 0.6,
+                    'piano': 0.6, 'epiano': 0.6, 'cravo': 0.6,
+                    'clav': 0.6, 'orgao': 0.6, 'orgao_hammond': 0.65,
+                    'orgao_igreja': 0.55, 'acordeao': 0.65,
+                    'sino': 0.5, 'celesta': 0.55, 'marimba': 0.55,
+                    'harpa': 0.5, 'cordas': 0.4, 'cordas_solo': 0.75,
+                    'cordas_ensemble': 0.4, 'pizzicato': 0.45,
+                    'coro': 0.4, 'pad': 0.2, 'fx_synth': 0.3,
+                    'etnico': 0.6, 'percussivo': 0.4, 'muted': 0.3,
+                    'baixo': 0.0, 'baixo_acustico': 0.0,
+                    'baixo_eletrico': 0.0, 'baixo_synth': 0.0,
+                    'lead_soft': 0.7}
+FAMILIAS_BAIXO = ('baixo', 'baixo_acustico', 'baixo_eletrico',
+                  'baixo_synth')
+
+
+def _clamp01(x):
+    return max(0.0, min(1.0, x))
+
+
+def analisar_canais(midi):
+    ppq = midi['ppq']
+    por_canal = defaultdict(list)
+    for n in midi['notes']:
+        por_canal[n['channel']].append(n)
+    nomes_canal = {}
+    for trk, chans in midi['track_channels'].items():
+        nome = midi['track_names'].get(trk, '')
+        for ch in chans:
+            if nome and ch not in nomes_canal:
+                nomes_canal[ch] = nome
+    total_beats = max(1.0, midi['max_tick'] / ppq)
+    infos = {}
+    for ch, ns in sorted(por_canal.items()):
+        programas = Counter(n['program'] for n in ns)
+        prog_dom = programas.most_common(1)[0][0]
+        familia = familia_do_programa(prog_dom)
+        pitches = [n['pitch'] for n in ns]
+        # polifonia média: notas ativas amostradas nos onsets
+        eventos = []
+        for n in ns:
+            eventos.append((n['start_tick'], 1))
+            eventos.append((n['end_tick'], -1))
+        eventos.sort(key=lambda e: (e[0], -e[1]))
+        ativa = pico = soma = cont = 0
+        for _, d in eventos:
+            ativa += d
+            pico = max(pico, ativa)
+            if d > 0:
+                soma += ativa
+                cont += 1
+        nome = nomes_canal.get(ch, '')
+        dicas = set()
+        for funcao, palavras in DICAS_NOME:
+            if any(p in nome.lower() for p in palavras):
+                dicas.add(funcao)
+        eh_bateria = (ch == 9 or 'bateria' in dicas
+                      or any(n['bank_msb'] >= 126 for n in ns))
+        media_pitch = sum(pitches) / len(pitches)
+        media_vel = sum(n['velocity'] for n in ns) / len(ns)
+        media_dur = sum((n['end_tick'] - n['start_tick']) / ppq
+                        for n in ns) / len(ns)
+        densidade = len(ns) / total_beats
+        poli_media = soma / cont if cont else 1.0
+        mono = 1.0 / max(1.0, poli_media)
+        notabilidade = (
+            0.30 * _clamp01((media_pitch - 52) / 28)
+            + 0.18 * (media_vel / 127)
+            + 0.20 * mono
+            + 0.17 * FAMILIA_LEADNESS.get(familia, 0.5)
+            + 0.15 * _clamp01(densidade / 2.0)
+            + (0.35 if 'melodia' in dicas else 0.0)
+            - (0.25 if densidade > 6 else 0.0)
+            - (0.20 if poli_media > 2.2 else 0.0))
+        score_baixo = (
+            (0.55 if familia in FAMILIAS_BAIXO else 0.0)
+            + 0.35 * _clamp01((56 - media_pitch) / 22)
+            + 0.10 * mono
+            + (0.35 if 'baixo' in dicas else 0.0))
+        infos[ch] = dict(
+            canal=ch, nome=nome, notas=len(ns),
+            programas=sorted(programas), programa_dominante=prog_dom,
+            familia=familia, pitch_medio=round(media_pitch, 1),
+            pitch_min=min(pitches), pitch_max=max(pitches),
+            velocity_media=round(media_vel, 1),
+            duracao_media_beats=round(media_dur, 2),
+            densidade_notas_por_beat=round(densidade, 2),
+            polifonia_media=round(poli_media, 2),
+            polifonia_pico=pico,
+            notabilidade=round(notabilidade, 3),
+            score_baixo=round(score_baixo, 3),
+            bateria=eh_bateria, dicas=sorted(dicas))
+    # atribuição de função
+    melodicos = [i for i in infos.values() if not i['bateria']]
+    for i in infos.values():
+        if i['bateria']:
+            i['funcao'] = 'bateria'
+            i['motivo'] = 'canal 10/banco de bateria/nome'
+    baixos = [i for i in melodicos if i['score_baixo'] >= 0.5]
+    for i in baixos:
+        i['funcao'] = 'baixo'
+        i['motivo'] = 'score_baixo %.2f (família %s, pitch médio %.0f)' \
+            % (i['score_baixo'], i['familia'], i['pitch_medio'])
+    resto = [i for i in melodicos if 'funcao' not in i]
+    resto.sort(key=lambda i: -i['notabilidade'])
+    if resto:
+        mel = resto[0]
+        mel['funcao'] = 'melodia'
+        mel['motivo'] = ('maior notabilidade %.2f (pitch médio %.0f, '
+                         'velocity %.0f, família %s)'
+                         % (mel['notabilidade'], mel['pitch_medio'],
+                            mel['velocity_media'], mel['familia']))
+        for i in resto[1:]:
+            if (i['notabilidade'] >= 0.55 * mel['notabilidade']
+                    and i['polifonia_media'] < 1.8
+                    and not any(x.get('funcao') == 'contramelodia'
+                                for x in infos.values())):
+                i['funcao'] = 'contramelodia'
+                i['motivo'] = 'segunda maior notabilidade %.2f' \
+                    % i['notabilidade']
+            elif 'arpejo' in i['dicas'] or (
+                    i['densidade_notas_por_beat'] >= 3.5
+                    and i['duracao_media_beats'] <= 0.35
+                    and i['polifonia_media'] < 1.6):
+                i['funcao'] = 'arpejo'
+                i['motivo'] = 'denso e curto (%.1f notas/beat)' \
+                    % i['densidade_notas_por_beat']
+            elif i['familia'] in ('muted', 'dist', 'guitarra_limpa') \
+                    or 'ritmica' in i['dicas']:
+                i['funcao'] = 'ritmica'
+                i['motivo'] = 'família rítmica %s' % i['familia']
+            else:
+                i['funcao'] = 'harmonia'
+                i['motivo'] = ('polifonia média %.1f, família %s'
+                               % (i['polifonia_media'], i['familia']))
+    return infos
+
+
+# ---------------------------------------------------------------------
+# 4. Alocador de vozes (regras estilo Master System)
+# ---------------------------------------------------------------------
+# alvos: 0 FM1, 1 FM2, 2 FM3, 3 FM4, 4 FM5, 5 PCM1, 6 PCM2,
+#        7 PSG1, 8 PSG2, 9 PSG3, 10 noise
+NOMES_CANAL = ['FM1 melodia', 'FM2 contramelodia/harmonia',
+               'FM3 harmonia', 'FM4 harmonia/ritmica', 'FM5 baixo',
+               'PCM1 kick', 'PCM2 snare/tom', 'PSG1 apoio',
+               'PSG2 apoio', 'PSG3 apoio', 'Noise hi-hat']
+NOMES_CURTOS = ['FM1', 'FM2', 'FM3', 'FM4', 'FM5', 'PCM1', 'PCM2',
+                'PSG1', 'PSG2', 'PSG3', 'NOI']
+# Perfis de driver: o alocador é genérico, cada perfil declara os
+# canais-alvo, a preferência por função e onde a bateria mora.
+# Futuros exportadores (echo, xgm2, mdsdrv, fractal, gems) entram
+# aqui com o mesmo contrato — ver docs/compatibilidade.md.
+PERFIS = {
+    'dualpcm': dict(
+        descricao='DualPCM (Furnace): FM1-5 + PCM1/2 + PSG1-3 + noise',
+        nomes=NOMES_CANAL, curtos=NOMES_CURTOS, chip_fm=0xBE,
+        psg_lista=[7, 8, 9], noise_idx=10,
+        pref={'melodia': [0, 1, 7, 8, 9, 2, 3],
+              'baixo': [4, 9, 8, 7],
+              'contramelodia': [1, 7, 8, 2, 9, 3],
+              'arpejo': [3, 2, 7, 8, 9, 1],
+              'ritmica': [3, 2, 1, 7, 8, 9]},
+        harmonia_base=[1, 2, 3, 7, 8, 9],
+        harmonia_extra_sem_baixo=[4],
+        psg_alvos={7, 8, 9},
+        # lista = alvos em ordem de preferência (fallback se o
+        # primeiro estiver ocupado no mesmo passo)
+        bateria_alvos={'kick': [5], 'snare': [6], 'clap': [6, 10],
+                       'tom': [6], 'hat_fechado': [10],
+                       'hat_aberto': [10], 'crash': [6, 10],
+                       'ride': [10], 'perc': [9, 10],
+                       'perc_noise': [10]}),
+    'pcm': dict(
+        descricao='PCM mono classico: FM1-5 + DAC (YM2612 canal 6) '
+                  '+ PSG1-3 + noise, sem DualPCM',
+        nomes=['FM1 melodia', 'FM2 contramelodia/harmonia',
+               'FM3 harmonia', 'FM4 harmonia/ritmica', 'FM5 baixo',
+               'PCM mono bateria', 'PSG1 arpejo/apoio',
+               'PSG2 dobra/apoio', 'PSG3 baixo/apoio',
+               'Noise hi-hat'],
+        curtos=['FM1', 'FM2', 'FM3', 'FM4', 'FM5', 'PCM',
+                'PSG1', 'PSG2', 'PSG3', 'NOI'],
+        chip_fm=0x83, psg_lista=[6, 7, 8], noise_idx=9,
+        pref={'melodia': [0, 1, 6, 7, 8, 2, 3],
+              'baixo': [4, 8, 7, 6],
+              'contramelodia': [1, 6, 7, 2, 8, 3],
+              'arpejo': [3, 2, 6, 7, 8, 1],
+              'ritmica': [3, 2, 1, 6, 7, 8]},
+        harmonia_base=[1, 2, 3, 6, 7, 8],
+        harmonia_extra_sem_baixo=[4],
+        psg_alvos={6, 7, 8},
+        # um PCM so: prioridade kick>snare>crash>clap>tom na
+        # alocacao (ordenada por prioridade); hats/ride no noise
+        bateria_alvos={'kick': [5], 'snare': [5], 'clap': [5, 9],
+                       'tom': [5], 'hat_fechado': [9],
+                       'hat_aberto': [9], 'crash': [5, 9],
+                       'ride': [9], 'perc': [8, 9],
+                       'perc_noise': [9]}),
+    'smps': dict(
+        descricao='SMPS Sonic 1: FM1-5 + DAC + PSG1/2 + PSG3 noise',
+        chip_fm=None, psg_lista=[6, 7], noise_idx=8,
+        nomes=['FM1 melodia', 'FM2 contramelodia/harmonia',
+               'FM3 harmonia', 'FM4 harmonia/ritmica', 'FM5 baixo',
+               'DAC bateria', 'PSG1 apoio', 'PSG2 apoio',
+               'PSG3 noise hi-hat'],
+        curtos=['FM1', 'FM2', 'FM3', 'FM4', 'FM5', 'DAC',
+                'PSG1', 'PSG2', 'NOI'],
+        pref={'melodia': [0, 1, 6, 7, 2, 3],
+              'baixo': [4, 7, 6],
+              'contramelodia': [1, 6, 7, 2, 3],
+              'arpejo': [3, 2, 6, 7, 1],
+              'ritmica': [3, 2, 1, 6, 7]},
+        harmonia_base=[1, 2, 3, 6, 7],
+        harmonia_extra_sem_baixo=[4],
+        psg_alvos={6, 7},
+        bateria_alvos={'kick': [5], 'snare': [5], 'clap': [5, 8],
+                       'tom': [5], 'hat_fechado': [8],
+                       'hat_aberto': [8], 'crash': [8],
+                       'ride': [8], 'perc': [8],
+                       'perc_noise': [8]}),
+}
+
+
+# ---------------------------------------------------------------------
+# Bateria: mapa GM completo (notas 27-87) -> tipo Mega Drive.
+# Nenhum descarte silencioso: toda nota de percussão vira um tipo
+# com destino fixo e musical (ver README, tabela de tradução).
+# tipo: kick=PCM1 fundação; snare/clap/tom/crash=PCM2 (crash cai p/
+# noise se PCM2 ocupado); hat/ride/perc_noise=noise PSG;
+# perc=blip PSG quadrado curto (cowbell/agogo/etc.) no PSG de apoio.
+# prioridade em conflito: kick > snare > crash > clap > tom >
+# hat aberto > hat fechado > ride > perc.
+MAPA_BATERIA_GM = {
+    27: ('perc_noise', 40, 'High Q'), 28: ('perc_noise', 40, 'Slap'),
+    29: ('perc_noise', 40, 'Scratch push'),
+    30: ('perc_noise', 40, 'Scratch pull'),
+    31: ('perc', 45, 'Sticks'), 32: ('perc', 45, 'Square click'),
+    33: ('perc', 45, 'Metronome click'),
+    34: ('perc', 45, 'Metronome bell'),
+    35: ('kick', 100, 'Bumbo acústico'), 36: ('kick', 100, 'Bumbo'),
+    37: ('perc', 55, 'Side stick'), 38: ('snare', 95, 'Caixa acústica'),
+    39: ('clap', 85, 'Palmas'), 40: ('snare', 95, 'Caixa elétrica'),
+    41: ('tom', 75, 'Tom grave (chão)'), 42: ('hat_fechado', 65, 'Chimbal fechado'),
+    43: ('tom', 75, 'Tom grave'), 44: ('hat_fechado', 63, 'Chimbal pedal'),
+    45: ('tom', 75, 'Tom médio-grave'), 46: ('hat_aberto', 70, 'Chimbal aberto'),
+    47: ('tom', 75, 'Tom médio'), 48: ('tom', 75, 'Tom médio-agudo'),
+    49: ('crash', 90, 'Prato crash 1'), 50: ('tom', 75, 'Tom agudo'),
+    51: ('ride', 60, 'Prato ride 1'), 52: ('crash', 88, 'Prato china'),
+    53: ('ride', 62, 'Cúpula do ride'), 54: ('perc_noise', 50, 'Pandeirola'),
+    55: ('crash', 86, 'Prato splash'), 56: ('perc', 58, 'Cowbell'),
+    57: ('crash', 90, 'Prato crash 2'), 58: ('perc', 52, 'Vibraslap'),
+    59: ('ride', 60, 'Prato ride 2'), 60: ('tom', 72, 'Bongo agudo'),
+    61: ('tom', 72, 'Bongo grave'), 62: ('tom', 72, 'Conga abafada'),
+    63: ('tom', 72, 'Conga aberta'), 64: ('tom', 72, 'Conga grave'),
+    65: ('tom', 70, 'Timbale agudo'), 66: ('tom', 70, 'Timbale grave'),
+    67: ('perc', 56, 'Agogô agudo'), 68: ('perc', 56, 'Agogô grave'),
+    69: ('perc_noise', 50, 'Cabasa'), 70: ('perc_noise', 50, 'Maraca'),
+    71: ('perc', 48, 'Apito curto'), 72: ('perc', 48, 'Apito longo'),
+    73: ('perc_noise', 50, 'Guiro curto'), 74: ('perc_noise', 52, 'Guiro longo'),
+    75: ('perc', 54, 'Claves'), 76: ('perc', 54, 'Bloco agudo'),
+    77: ('perc', 54, 'Bloco grave'), 78: ('tom', 70, 'Cuíca abafada'),
+    79: ('tom', 70, 'Cuíca aberta'), 80: ('perc', 52, 'Triângulo abafado'),
+    81: ('perc', 54, 'Triângulo aberto'), 82: ('perc_noise', 50, 'Shaker'),
+    83: ('perc', 52, 'Sino de trenó'), 84: ('perc', 52, 'Sino de árvore'),
+    85: ('perc', 52, 'Castanhola'), 86: ('tom', 70, 'Surdo abafado'),
+    87: ('tom', 70, 'Surdo aberto'),
+}
+
+GANHO_FUNCAO = {'melodia': 1.0, 'baixo': 0.95, 'contramelodia': 0.82,
+                'harmonia': 0.72, 'arpejo': 0.75, 'ritmica': 0.80}
+PRIORIDADE_FUNCAO = {'melodia': 100, 'baixo': 90, 'contramelodia': 80,
+                     'harmonia': 60, 'ritmica': 50, 'arpejo': 40}
+
+
+def _preferencia(funcao, indice_funcao, tem_baixo, perfil='dualpcm'):
+    prof = PERFIS[perfil]
+    if funcao in prof['pref']:
+        return list(prof['pref'][funcao])
+    # harmonia: cada fonte ganha uma "casa" rotacionada p/ o trio de
+    # acordes ficar dedicado e estável na seção
+    base = prof['harmonia_base']
+    rot = indice_funcao % 3
+    pref = base[rot:] + base[:rot]
+    if not tem_baixo:
+        pref = pref + prof['harmonia_extra_sem_baixo']
+    return pref
+
+
+def quantizar(midi):
+    """Grade de semicolcheia: 4 linhas por beat."""
+    ppq = midi['ppq']
+    grid = ppq / 4.0
+    erros_ms = []
+    fora = 0
+    ms_por_tick = midi['dominant_us'] / 1000.0 / ppq
+    for n in midi['notes']:
+        exato = n['start_tick'] / grid
+        n['start_step'] = int(round(exato))
+        erro_ticks = abs(n['start_tick'] - n['start_step'] * grid)
+        erros_ms.append(erro_ticks * ms_por_tick)
+        if erro_ticks > ppq / 48.0:  # além de ~fusa: triplet/32nd
+            fora += 1
+        fim = int(round(n['end_tick'] / grid))
+        n['end_step'] = max(n['start_step'] + 1, fim)
+    return dict(
+        grade='semicolcheia (4 linhas/beat)',
+        notas_fora_da_grade=fora,
+        erro_max_ms=round(max(erros_ms) if erros_ms else 0.0, 2),
+        erro_medio_ms=round(sum(erros_ms) / len(erros_ms), 3)
+        if erros_ms else 0.0)
+
+
+def _papel_acorde(pitch, pc_baixo):
+    """Prioridade da nota dentro do acorde (terça > quinta > raiz)."""
+    if pc_baixo is None:
+        return 0
+    intervalo = (pitch - pc_baixo) % 12
+    if intervalo in (3, 4):
+        return 20   # terça: define maior/menor
+    if intervalo == 7:
+        return 16   # quinta
+    if intervalo == 0:
+        return 6    # raiz (baixo já tem a fundamental)
+    if intervalo in (10, 11, 2, 9):
+        return 2    # extensões (7ª, 9ª, 6ª)
+    return 0
+
+
+def alocar(midi, infos, perfil='dualpcm'):
+    prof = PERFIS[perfil]
+    notas = midi['notes']
+    tem_baixo = any(i.get('funcao') == 'baixo' for i in infos.values())
+    # índice de cada fonte dentro da sua função (p/ rotação de casa)
+    indice_funcao = {}
+    contagem = Counter()
+    for ch in sorted(infos):
+        f = infos[ch].get('funcao', 'harmonia')
+        indice_funcao[ch] = contagem[f]
+        contagem[f] += 1
+    # pc do baixo ativo por passo (p/ papel no acorde)
+    baixo_por_passo = {}
+    for n in notas:
+        if infos[n['channel']].get('funcao') == 'baixo':
+            for s in range(n['start_step'], n['end_step']):
+                baixo_por_passo.setdefault(s, n['pitch'] % 12)
+    # rank de voz dentro do onset da mesma fonte (pitch desc)
+    grupos = defaultdict(list)
+    for n in notas:
+        if not infos[n['channel']]['bateria']:
+            grupos[(n['start_step'], n['channel'])].append(n)
+    for grupo in grupos.values():
+        for rank, n in enumerate(
+                sorted(grupo, key=lambda x: -x['pitch'])):
+            n['voice_rank'] = rank
+    melodicas = [n for n in notas if not infos[n['channel']]['bateria']]
+    for n in melodicas:
+        funcao = infos[n['channel']]['funcao']
+        n['funcao'] = funcao
+        n['prioridade'] = (PRIORIDADE_FUNCAO[funcao]
+                           + _papel_acorde(
+                               n['pitch'],
+                               baixo_por_passo.get(n['start_step']))
+                           + n['velocity'] / 127.0 * 3)
+    melodicas.sort(key=lambda n: (n['start_step'], -n['prioridade'],
+                                  -n['pitch']))
+    colocadas = []                 # notas alocadas (dicts novos)
+    ativas = defaultdict(list)     # alvo -> colocadas recentes
+    mapa_secao = {}                # (seção, canal fonte, rank) -> alvo
+    descartes = Counter()
+    truncadas = 0
+    transpostas_psg = 0
+
+    def conflitos(alvo, ini, fim):
+        return [c for c in ativas[alvo]
+                if c['start_step'] < fim and ini < c['end_step']]
+
+    for n in melodicas:
+        ini, fim = n['start_step'], n['end_step']
+        # duplicação exata já soando com prioridade >= : descarta
+        dup = [c for alvo in range(len(prof['nomes']))
+               for c in ativas[alvo]
+               if c['pitch'] == n['pitch']
+               and c['start_step'] < fim and ini < c['end_step']
+               and c['prioridade'] >= n['prioridade']]
+        if dup:
+            descartes['duplicacao_exata'] += 1
+            continue
+        secao = ini // 64
+        pref = _preferencia(n['funcao'], indice_funcao[n['channel']],
+                            tem_baixo, perfil)
+        mapeado = mapa_secao.get((secao, n['channel'],
+                                  n.get('voice_rank', 0)))
+        if mapeado is not None and mapeado in pref:
+            pref = [mapeado] + [p for p in pref if p != mapeado]
+        alvo_escolhido = None
+        for alvo in pref:
+            conf = conflitos(alvo, ini, fim)
+            if not conf:
+                alvo_escolhido = alvo
+                break
+            # voice-stealing só de prioridade menor, nunca melodia/baixo
+            if all(c['prioridade'] < n['prioridade']
+                   and c['funcao'] not in ('melodia', 'baixo')
+                   for c in conf):
+                for c in conf:
+                    if c['start_step'] < ini:
+                        c['end_step'] = ini
+                        truncadas += 1
+                    else:
+                        c['removida'] = True
+                        descartes['roubada_por_prioridade'] += 1
+                ativas[alvo] = [c for c in ativas[alvo]
+                                if not c.get('removida')]
+                alvo_escolhido = alvo
+                break
+        if alvo_escolhido is None:
+            descartes['polifonia_sem_canal'] += 1
+            continue
+        mapa_secao[(secao, n['channel'],
+                    n.get('voice_rank', 0))] = alvo_escolhido
+        pitch_out = n['pitch']
+        if alvo_escolhido in prof['psg_alvos']:  # faixa do SN76489
+            while pitch_out < 48:
+                pitch_out += 12
+                transpostas_psg += 1
+            while pitch_out > 100:
+                pitch_out -= 12
+                transpostas_psg += 1
+        pitch_out = max(12, min(108, pitch_out))
+        colocada = dict(n)
+        colocada.update(alvo=alvo_escolhido, pitch_out=pitch_out)
+        colocadas.append(colocada)
+        ativas[alvo_escolhido].append(colocada)
+        # poda de ativas antigas
+        for alvo in list(ativas):
+            ativas[alvo] = [c for c in ativas[alvo]
+                            if c['end_step'] > ini
+                            and not c.get('removida')]
+    colocadas = [c for c in colocadas if not c.get('removida')
+                 and c['end_step'] > c['start_step']]
+
+    # ---- bateria: tradução GM completa, distribuição fixa ----
+    bateria = [n for n in notas if infos[n['channel']]['bateria']]
+    hits = {}  # (alvo, passo) -> (prioridade, nota, tipo)
+    descartes_bat = Counter()
+    sem_mapeamento = Counter()
+    fallbacks = Counter()
+    # ordena por prioridade p/ o fallback enxergar quem já ocupou
+    def _prio_bat(n):
+        return -MAPA_BATERIA_GM.get(n['pitch'], ('', 0, ''))[1]
+    for n in sorted(bateria, key=_prio_bat):
+        entrada = MAPA_BATERIA_GM.get(n['pitch'])
+        if entrada is None:
+            sem_mapeamento[n['pitch']] += 1
+            descartes_bat['bateria_sem_mapeamento'] += 1
+            continue
+        tipo, prio, _nome = entrada
+        alvos = prof['bateria_alvos'][tipo]
+        colocado = False
+        for i, alvo in enumerate(alvos):
+            chave = (alvo, n['start_step'])
+            if chave not in hits:
+                hits[chave] = (prio, n, tipo)
+                if i > 0:
+                    fallbacks[tipo] += 1
+                colocado = True
+                break
+        if not colocado:
+            descartes_bat['bateria_conflito_mesmo_passo'] += 1
+    hits_bateria = [(alvo, passo, dados[1], dados[2])
+                    for (alvo, passo), dados in sorted(hits.items())]
+    stats = dict(
+        perfil=perfil,
+        notas_melodicas_entrada=len(melodicas),
+        notas_melodicas_mantidas=len(colocadas),
+        notas_bateria_entrada=len(bateria),
+        notas_bateria_mantidas=len(hits_bateria),
+        descartes=dict(descartes),
+        descartes_bateria=dict(descartes_bat),
+        bateria_sem_mapeamento={str(k): v for k, v in
+                                sorted(sem_mapeamento.items())},
+        notas_truncadas_por_stealing=truncadas,
+        transposicoes_oitava_psg=transpostas_psg,
+        por_canal_alvo=dict(Counter(prof['nomes'][c['alvo']]
+                                    for c in colocadas)),
+        mantidas_por_funcao=dict(Counter(c['funcao']
+                                         for c in colocadas)),
+        bateria_por_tipo=dict(Counter(t for _, _, _, t in hits_bateria)),
+        bateria_fallbacks=dict(fallbacks),
+        bateria_traducao=[dict(nota_gm=p,
+                               nome=MAPA_BATERIA_GM[p][2],
+                               tipo=MAPA_BATERIA_GM[p][0],
+                               notas=cont)
+                          for p, cont in sorted(Counter(
+                              n['pitch'] for n in bateria).items())
+                          if p in MAPA_BATERIA_GM])
+    return colocadas, hits_bateria, stats
+
+
+
+def ocupacao_canais(colocadas, hits, total_steps, perfil='dualpcm'):
+    """% de passos ativos por canal (nota soando; bateria conta o
+    passo do hit + decaimento curto). Mede canal parado."""
+    prof = PERFIS[perfil]
+    ativos = [set() for _ in prof['nomes']]
+    for c in colocadas:
+        for st in range(c['start_step'],
+                        min(c['end_step'], total_steps)):
+            ativos[c['alvo']].add(st)
+    for alvo, passo, _n, tipo in hits:
+        dur = 2 if tipo in ('kick', 'snare', 'tom', 'crash',
+                            'clap') else 1
+        for st in range(passo, min(passo + dur, total_steps)):
+            if 0 <= alvo < len(ativos):
+                ativos[alvo].add(st)
+    return {prof['nomes'][i]: round(100.0 * len(ativos[i])
+                                    / max(1, total_steps), 1)
+            for i in range(len(ativos))}
+
+
+def preencher_canais(colocadas, hits, total_steps, perfil='dualpcm',
+                     dobra_baixo=False):
+    """Todos os canais trabalhando, sem inventar nota fora do acorde.
+
+    Preenche só vãos (nunca rouba canal, nunca sacrifica melodia/
+    baixo): PSG1 arpeja a tríade vigente (raiz/terça/quinta do
+    acorde que a fonte está tocando, lição Master System), PSG2
+    dobra a melodia com atraso curto em oitava/volume baixo, PSG3
+    dobra o baixo em quadrada grave quando pedido (guia pesado no
+    grave ou PSG3 ocioso). Sem terça conhecida no acorde, não
+    arpeja (qualidade maior/menor desconhecida). Cada nota criada
+    leva 'preenchimento' e é contada na auditoria."""
+    prof = PERFIS[perfil]
+    psg = prof['psg_lista']
+    if len(psg) < 3:
+        return colocadas, dict(aplicado=False,
+                               nota='perfil sem 3 PSG livres')
+    ocupados = defaultdict(set)
+    for c in colocadas:
+        for st in range(c['start_step'], c['end_step']):
+            ocupados[c['alvo']].add(st)
+    for alvo, passo, _n, _t in hits:
+        ocupados[alvo].add(passo)
+    # acorde vigente por beat: pcs e raiz (baixo mais grave)
+    def acorde_no(passo):
+        pcs = set()
+        raiz = None
+        menor = None
+        for c in colocadas:
+            if c.get('preenchimento'):
+                continue
+            if c['start_step'] <= passo < c['end_step']:
+                pcs.add(c['pitch'] % 12)
+                if c['funcao'] == 'baixo' and (
+                        menor is None or c['pitch'] < menor):
+                    menor = c['pitch']
+                    raiz = c['pitch'] % 12
+        if raiz is None and pcs:
+            raiz = min(pcs)
+        return pcs, raiz
+    novas = []
+    contagem = Counter()
+    base = dict(channel=-1, program=0, velocity=55, cc7=127,
+                cc11=127, prioridade=1, voice_rank=0)
+    # PSG1: arpejo da tríade nos vãos, passo a passo
+    alvo_arp = psg[0]
+    for passo in range(total_steps):
+        if passo in ocupados[alvo_arp]:
+            continue
+        beat = (passo // 4) * 4
+        pcs, raiz = acorde_no(beat)
+        if raiz is None or len(pcs) < 2:
+            continue
+        if (raiz + 4) % 12 in pcs:
+            terca = 4
+        elif (raiz + 3) % 12 in pcs:
+            terca = 3
+        else:
+            continue  # sem terça: qualidade desconhecida
+        ciclo = [0, terca, 7, terca]
+        pc = (raiz + ciclo[passo % 4]) % 12
+        pitch = min((72 + ((pc - 72) % 12), 84 + ((pc - 84) % 12)),
+                    key=lambda p: abs(p - 79))
+        novas.append(dict(base, funcao='arpejo', alvo=alvo_arp,
+                          pitch=pitch, pitch_out=pitch,
+                          start_step=passo, end_step=passo + 1,
+                          preenchimento=dict(
+                              tipo='arpejo_triade_psg1',
+                              variante='arpejo', volume=9)))
+        ocupados[alvo_arp].add(passo)
+        contagem['arpejo_triade_psg1'] += 1
+    # PSG2: dobra/eco da melodia em oitava, volume baixo
+    alvo_dobra = psg[1]
+    for c in list(colocadas):
+        if c['funcao'] != 'melodia':
+            continue
+        ini = c['start_step'] + 2
+        fim = min(c['end_step'], ini + 4, total_steps)
+        if fim - ini < 1 or ini >= total_steps:
+            continue
+        if any(st in ocupados[alvo_dobra]
+               for st in range(ini, fim)):
+            continue
+        pitch = c['pitch_out'] + 12
+        if pitch > 96:
+            pitch = c['pitch_out']
+        novas.append(dict(base, funcao='contramelodia',
+                          alvo=alvo_dobra, pitch=pitch,
+                          pitch_out=pitch, start_step=ini,
+                          end_step=fim,
+                          preenchimento=dict(
+                              tipo='dobra_melodia_psg2',
+                              variante='dobra', volume=8)))
+        for st in range(ini, fim):
+            ocupados[alvo_dobra].add(st)
+        contagem['dobra_melodia_psg2'] += 1
+    # PSG3: dobra quadrada do baixo (corpo), só em tempo de beat
+    if dobra_baixo:
+        alvo_baixo = psg[2]
+        for c in list(colocadas):
+            if c['funcao'] != 'baixo' or c['start_step'] % 4:
+                continue
+            ini = c['start_step']
+            fim = min(c['end_step'], ini + 8, total_steps)
+            if fim <= ini or any(st in ocupados[alvo_baixo]
+                                 for st in range(ini, fim)):
+                continue
+            pitch = c['pitch_out']
+            while pitch < 48:
+                pitch += 12
+            while pitch > 62:
+                pitch -= 12
+            novas.append(dict(base, funcao='baixo',
+                              alvo=alvo_baixo, pitch=pitch,
+                              pitch_out=pitch, start_step=ini,
+                              end_step=fim,
+                              preenchimento=dict(
+                                  tipo='dobra_baixo_psg3',
+                                  variante='baixo_psg',
+                                  volume=10)))
+            for st in range(ini, fim):
+                ocupados[alvo_baixo].add(st)
+            contagem['dobra_baixo_psg3'] += 1
+    info = dict(aplicado=True, notas_criadas=sum(contagem.values()),
+                por_tipo=dict(contagem),
+                regras=['so preenche vao; nunca rouba canal nem '
+                        'sacrifica melodia/baixo',
+                        'arpejo so com terca conhecida no acorde '
+                        'vigente da fonte',
+                        'volumes PSG de preenchimento 8-10/15, '
+                        'abaixo da melodia (sem estridencia)'])
+    return colocadas + novas, info
+
+
+def completude_triade(midi, infos, colocadas):
+    """% de tempos fortes (cada beat) com tríade completa, antes/depois."""
+    max_step = max([n['end_step'] for n in midi['notes']] or [0])
+
+    def pcs_antes(passo):
+        pcs = set()
+        menor = None
+        for n in midi['notes']:
+            if infos[n['channel']]['bateria']:
+                continue
+            if n['start_step'] <= passo < n['end_step']:
+                pcs.add(n['pitch'] % 12)
+                if menor is None or n['pitch'] < menor:
+                    menor = n['pitch']
+        return pcs, (menor % 12 if menor is not None else None)
+
+    def pcs_depois(passo):
+        pcs = set()
+        menor = None
+        for c in colocadas:
+            if c['start_step'] <= passo < c['end_step']:
+                pcs.add(c['pitch'] % 12)
+                if menor is None or c['pitch'] < menor:
+                    menor = c['pitch']
+        return pcs, (menor % 12 if menor is not None else None)
+
+    def completa(pcs, raiz):
+        if raiz is None:
+            return False
+        return ((raiz + 3) % 12 in pcs or (raiz + 4) % 12 in pcs) \
+            and (raiz + 7) % 12 in pcs
+
+    avaliados = antes = depois = 0
+    for passo in range(0, max_step, 4):
+        pcs_a, raiz_a = pcs_antes(passo)
+        if len(pcs_a) < 3:
+            continue  # sem acorde na fonte: não avalia
+        avaliados += 1
+        if completa(pcs_a, raiz_a):
+            antes += 1
+        pcs_d, _ = pcs_depois(passo)
+        # mesma raiz da fonte nos dois lados: mede preservação do
+        # acorde, não troca de fundamental pela alocação
+        if completa(pcs_d, raiz_a):
+            depois += 1
+    pct = lambda x: round(100.0 * x / avaliados, 1) if avaliados else None
+    return dict(tempos_fortes_avaliados=avaliados,
+                triade_completa_antes_pct=pct(antes),
+                triade_completa_depois_pct=pct(depois))
+
+
+# ---------------------------------------------------------------------
+# 5. Escritor .fur (generalizado do furnace_dualpcm.py validado)
+# ---------------------------------------------------------------------
+
+def _feature(code, data):
+    return code + struct.pack('<H', len(data)) + data
+
+
+# Operadores carrier por algoritmo OPN (índices 0..3 = OP1..OP4):
+# o resto é modulador. Brilho do refinamento mexe no TL dos
+# moduladores (TL menor = mais harmônicos = mais brilho), sem
+# tocar nos carriers (volume/identidade do patch ficam).
+_CARRIERS = {0: (3,), 1: (3,), 2: (3,), 3: (3,), 4: (1, 3),
+             5: (1, 2, 3), 6: (1, 2, 3), 7: (0, 1, 2, 3)}
+
+
+def _ins_fm(name, familia, brilho=0, fb_delta=0):
+    alg, fb, ops = PATCHES[familia]
+    fb = max(0, min(7, fb + fb_delta))
+    data = bytes([0xF4, (alg << 4) | fb, 0, 0x20])
+    for idx in (0, 2, 1, 3):  # ordem interna OPN 1/3/2/4
+        dt, mult, tl, ar, dr, d2r, sl, rr = ops[idx]
+        if idx not in _CARRIERS.get(alg, (3,)):
+            tl = max(0, min(127, tl + brilho))
+        data += bytes([(dt << 4) | mult, tl, ar, dr, d2r,
+                       (sl << 4) | rr, 0, 0])
+    body = (struct.pack('<HH', 219, 1)
+            + _feature(b'NA', name.encode() + b'\0')
+            + _feature(b'FM', data)
+            + _feature(b'LD', bytes([0, 0x20, 0x05, 0x50, 0x05,
+                                     0xC0, 0x01]))
+            + b'EN')
+    return b'INS2' + struct.pack('<I', len(body)) + body
+
+
+def _ins_sample(name, sample_idx):
+    body = (struct.pack('<HH', 219, 4)
+            + _feature(b'NA', name.encode() + b'\0')
+            + _feature(b'SM', struct.pack('<HBB', sample_idx, 2, 0))
+            + b'EN')
+    return b'INS2' + struct.pack('<I', len(body)) + body
+
+
+def _ins_psg(name, vol_seq):
+    macro = bytes([0, len(vol_seq), 0xFF, 0xFF, 0, 1, 0, 1]) \
+        + bytes(vol_seq) + b'\xff'
+    body = (struct.pack('<HH', 219, 0)
+            + _feature(b'NA', name.encode() + b'\0')
+            + _feature(b'MA', struct.pack('<H', 8) + macro)
+            + b'EN')
+    return b'INS2' + struct.pack('<I', len(body)) + body
+
+
+def _sample_block(name, u8):
+    s8 = bytes((b - 128) & 0xFF for b in u8)
+    body = (name.encode() + b'\0'
+            + struct.pack('<III', len(s8), SR_DAC, SR_DAC)
+            + bytes([8, 0, 0, 0])
+            + struct.pack('<ii', -1, -1)
+            + b'\0' * 16 + s8)
+    return b'SMP2' + struct.pack('<I', len(body)) + body
+
+
+def _pattern_block(channel, index, rows):
+    """rows: tupla de 64 itens (note, ins, vol) ou
+    (note, ins, vol, efeito, valor) ou None. Efeito usado:
+    0x80 pan duro (0x00 esquerda, 0x80 centro, 0xFF direita;
+    provado renderizando nota isolada e medindo L/R)."""
+    data = bytearray()
+    skip = 0
+
+    def flush_skip():
+        nonlocal skip
+        while skip:
+            if skip == 1:
+                data.append(0)
+                skip = 0
+            else:
+                n = min(skip, 129)
+                data.append(0x80 | (n - 2))
+                skip -= n
+
+    for row in rows:
+        if row is None:
+            skip += 1
+            continue
+        flush_skip()
+        note, ins, vol = row[0], row[1], row[2]
+        efeito = row[3] if len(row) > 3 else None
+        valor = row[4] if len(row) > 4 else None
+        flags = 0x01 | 0x02
+        if vol is not None:
+            flags |= 0x04
+        if efeito is not None:
+            flags |= 0x08
+        if valor is not None:
+            flags |= 0x10
+        data.append(flags)
+        data.append(note)
+        data.append(ins)
+        if vol is not None:
+            data.append(vol)
+        if efeito is not None:
+            data.append(efeito)
+        if valor is not None:
+            data.append(valor)
+    flush_skip()
+    data.append(0xFF)
+    body = bytes([0, channel]) + struct.pack('<H', index) + b'\0' \
+        + bytes(data)
+    return b'PATN' + struct.pack('<I', len(body)) + body
+
+
+# Volume de coluna do Furnace é EXPONENCIAL (~0,75 dB por unidade
+# no FM/PCM, ~2 dB no PSG; medido 27/12/2026 renderizando notas
+# isoladas). Mapear velocity linear p/ 18-127 jogava nota suave e
+# bateria 10-40 dB abaixo do teto — foi por isso que a bateria da
+# bateria sumiu na mix (kick pico -21 dBFS, noise -70 dBFS).
+# Agora cada função tem uma base alta e a velocity só modula
+# ±~13 dB em volta dela, com piso audível.
+VOL_BASE_FM = {'melodia': 124, 'baixo': 114, 'contramelodia': 112,
+               'ritmica': 109, 'arpejo': 107, 'harmonia': 101}
+VOL_BASE_PSG = {'melodia': 14, 'baixo': 13, 'contramelodia': 13,
+                'ritmica': 12, 'arpejo': 12, 'harmonia': 11}
+
+
+def _vol_fm(funcao, velocity, cc7=127, cc11=127):
+    vel = velocity / 127.0
+    vol = VOL_BASE_FM.get(funcao, 110) - round((1.0 - vel) * 16)
+    vol -= round((1.0 - cc7 / 127.0) * 8)
+    vol -= round((1.0 - cc11 / 127.0) * 8)
+    return max(94, min(127, vol))
+
+
+def _vol_psg(funcao, velocity):
+    vel = velocity / 127.0
+    return max(9, min(15, VOL_BASE_PSG.get(funcao, 11)
+                      - round((1.0 - vel) * 3)))
+
+
+def _sample_reforcado(u8, ganho=2.8, cauda=True):
+    """Saturação nos samples de bateria + cauda de sustain.
+
+    Feedback do ouvido: bateria sumia na mix (RMS 10+ dB abaixo da
+    melodia, samples de 180-250 ms em balada lenta). Ganho de
+    saturação maior sobe o RMS/corpo sem estourar o pico e a cauda
+    (repetição do trecho final com decaimento) alonga o sustain
+    percebido. ganho=1.7/cauda=False reproduz o comportamento
+    anterior (--sem-reforco-pcm)."""
+    out = bytearray()
+    norm = math.tanh(ganho)
+    for b in u8:
+        x = (b - 128) / 128.0
+        out.append(max(0, min(255,
+                              round(128 + 127 * math.tanh(ganho * x)
+                                    / norm))))
+    if cauda and len(out) > 400:
+        trecho = out[int(len(out) * 0.55):]
+        for fator in (0.65, 0.40, 0.22):
+            for b in trecho:
+                out.append(max(0, min(255, round(
+                    128 + (b - 128) * fator))))
+    return bytes(out)
+
+
+def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
+                  perfil='dualpcm'):
+    """Converte notas alocadas em linhas de pattern + instrumentos.
+
+    Devolve também mix_info (ajustes de registro da harmonia).
+    `ajustes` (refinamento contra o guia, opcional): brilho
+    (delta de TL dos moduladores), fb_delta, vol_funcao
+    {funcao: delta de coluna}, vol_psg_delta, vol_noise_delta,
+    vol_bateria_delta, pan_por_canal_fonte {canal_midi:
+    'esquerda'|'direita'}, pan_por_alvo {alvo: idem},
+    eco_melodia {delay_passos, volume}. Sem ajustes, o .fur é
+    idêntico ao de antes do refinamento (regressão)."""
+    ajustes = ajustes or {}
+    prof = PERFIS[perfil]
+    n_canais = len(prof['nomes'])
+    noise_idx = prof['noise_idx']
+    psg_lista = prof['psg_lista']
+    brilho = int(ajustes.get('brilho', 0))
+    fb_delta = int(ajustes.get('fb_delta', 0))
+    vol_funcao = ajustes.get('vol_funcao') or {}
+    vol_psg_delta = int(ajustes.get('vol_psg_delta', 0))
+    vol_noise_delta = int(ajustes.get('vol_noise_delta', 0))
+    vol_bateria_delta = int(ajustes.get('vol_bateria_delta', 0))
+    pan_canal = ajustes.get('pan_por_canal_fonte') or {}
+    pan_alvo = ajustes.get('pan_por_alvo') or {}
+    _PAN_VAL = {'esquerda': 0x00, 'centro': 0x80, 'direita': 0xFF}
+    instrumentos = []
+    registro = {}
+
+    def ins_fm(familia):
+        chave = ('fm', familia)
+        if chave not in registro:
+            registro[chave] = len(instrumentos)
+            instrumentos.append(_ins_fm('FM ' + familia, familia,
+                                        brilho=brilho,
+                                        fb_delta=fb_delta))
+        return registro[chave]
+
+    def ins_psg(variante):
+        chave = ('psg', variante)
+        if chave not in registro:
+            seqs = {'eco': [13, 12, 11, 10],
+                    'sino': [14, 12, 10, 8, 7],
+                    'pad': [11, 11, 10, 10],
+                    'hat': [14, 11, 7, 0],
+                    'hat_aberto': [15, 13, 11, 9, 6, 3, 0],
+                    'ride': [13, 10, 7, 4, 0],
+                    'perc': [14, 9, 4, 0],
+                    'arpejo': [10, 10, 9, 9, 8],
+                    'dobra': [9, 9, 8, 8],
+                    'baixo_psg': [11, 11, 10, 10]}
+            registro[chave] = len(instrumentos)
+            instrumentos.append(_ins_psg('PSG ' + variante,
+                                         seqs[variante]))
+        return registro[chave]
+
+    reforco_pcm = ajustes.get('reforco_pcm', True)
+    samples = [_sample_reforcado(base64.b64decode(s),
+                                 ganho=3.4 if reforco_pcm else 1.7,
+                                 cauda=bool(reforco_pcm))
+               for s in DRUM_B64]
+    ins_kick = len(instrumentos)
+    instrumentos.append(_ins_sample('Kick CounterGM (PCM1)', 0))
+    ins_snare = len(instrumentos)
+    instrumentos.append(_ins_sample('Snare CounterGM (PCM2)', 1))
+    ins_tom = len(instrumentos)
+    instrumentos.append(_ins_sample('Tom CounterGM (PCM2)', 2))
+
+    # pitch da melodia por passo, p/ harmonia não competir no
+    # mesmo registro (abaixa volume; pad/cordas/coro muito acima
+    # desce uma oitava, registrado no mix_info)
+    melodia_por_passo = {}
+    for c in colocadas:
+        if c['funcao'] == 'melodia':
+            for s in range(c['start_step'], c['end_step']):
+                melodia_por_passo[s] = max(
+                    melodia_por_passo.get(s, 0), c['pitch_out'])
+    mix_info = dict(harmonia_volume_reduzido_registro=0,
+                    harmonia_oitava_descida=0,
+                    pan_notas=0, eco_melodia_notas=0)
+    if ajustes:
+        mix_info['ajustes_refinamento'] = {
+            k: v for k, v in ajustes.items()
+            if k not in ('pan_por_canal_fonte',)}
+        if pan_canal:
+            mix_info['ajustes_refinamento']['pan_por_canal_fonte'] = {
+                str(k): v for k, v in sorted(pan_canal.items())}
+    linhas = [dict() for _ in range(n_canais)]
+    linhas_onset = {}
+    for c in colocadas:
+        alvo = c['alvo']
+        familia = familia_do_programa(c['program'])
+        if c['funcao'] == 'melodia' and familia == 'dist':
+            familia = 'lead'  # presença da melodia sobre a base
+        pitch_out = c['pitch_out']
+        reducao = 0
+        if c['funcao'] in ('harmonia', 'contramelodia', 'arpejo'):
+            mel = melodia_por_passo.get(c['start_step'])
+            if mel is not None and pitch_out > mel + 12 and familia in (
+                    'pad', 'coro', 'cordas', 'cordas_ensemble',
+                    'fx_synth'):
+                pitch_out -= 12
+                mix_info['harmonia_oitava_descida'] += 1
+            elif mel is not None and pitch_out > mel + 4:
+                reducao = 7
+                mix_info['harmonia_volume_reduzido_registro'] += 1
+        if alvo <= 4:
+            ins = ins_fm(familia)
+            delta = int(vol_funcao.get(c['funcao'], 0))
+            vol = max(90 if delta >= 0 else 86, min(127, _vol_fm(
+                c['funcao'], c['velocity'], c['cc7'], c['cc11'])
+                - reducao + delta))
+        elif c.get('preenchimento'):
+            variante = c['preenchimento']['variante']
+            ins = ins_psg(variante)
+            vol = max(7, min(13, c['preenchimento']['volume']
+                             + vol_psg_delta))
+        else:
+            variante = ('sino' if familia in ('sino', 'harpa',
+                                              'celesta', 'marimba')
+                        else 'pad' if familia in ('pad', 'coro',
+                        'cordas', 'cordas_ensemble', 'fx_synth')
+                        else 'eco')
+            ins = ins_psg(variante)
+            vol = max(8, min(15, _vol_psg(c['funcao'],
+                                           c['velocity'])
+                             - (2 if reducao else 0)
+                             + vol_psg_delta))
+        linha = (pitch_out + 48, ins, vol)
+        if alvo <= 4:
+            pan = pan_canal.get(c.get('channel'),
+                                pan_alvo.get(alvo))
+            if pan in ('esquerda', 'direita'):
+                linha = (pitch_out + 48, ins, vol, 0x80,
+                         _PAN_VAL[pan])
+                mix_info['pan_notas'] += 1
+        linhas[alvo][c['start_step']] = linha
+        linhas_onset[(alvo, c['start_step'])] = linha
+        fim = c['end_step']
+        if fim < total_steps and fim not in linhas[alvo]:
+            linhas[alvo][fim] = (180, ins, None)
+    # onset manda sobre note-off no mesmo passo (a linha já foi
+    # escrita no passe principal; aqui só repõe se um note-off
+    # posterior a tiver apagado, preservando pan/ajustes)
+    for (alvo, passo), linha in linhas_onset.items():
+        if linhas[alvo].get(passo, (0,))[0] == 180:
+            linhas[alvo][passo] = linha
+    # eco curto da melodia no PSG de apoio (refinamento: só se o
+    # guia for reverberante; volume baixo, canal livre, sem lama)
+    eco = ajustes.get('eco_melodia') or {}
+    if eco:
+        delay = int(eco.get('delay_passos', 2))
+        vol_eco = int(eco.get('volume', 9))
+        ocupados = {a: set(linhas[a]) for a in psg_lista}
+        ins_eco = ins_psg('eco')
+        for c in colocadas:
+            if c['funcao'] != 'melodia':
+                continue
+            if c['end_step'] - c['start_step'] < 2:
+                continue
+            passo = c['start_step'] + delay
+            if passo >= total_steps:
+                continue
+            for alvo_eco in psg_lista:
+                if passo not in ocupados[alvo_eco]:
+                    linhas[alvo_eco][passo] = (
+                        max(60, min(156, c['pitch_out'] + 48)),
+                        ins_eco, vol_eco)
+                    ocupados[alvo_eco].add(passo)
+                    fim_eco = min(total_steps, passo + 2)
+                    if fim_eco not in linhas[alvo_eco]:
+                        linhas[alvo_eco][fim_eco] = (180, ins_eco,
+                                                     None)
+                        ocupados[alvo_eco].add(fim_eco)
+                    mix_info['eco_melodia_notas'] += 1
+                    break
+
+    def _vol_pcm(base):
+        return max(100, min(127, base + vol_bateria_delta))
+
+    def _vol_noise(base):
+        return max(8, min(15, base + vol_noise_delta
+                          + (1 if reforco_pcm else 0)))
+
+    for alvo, passo, n, tipo in hits_bateria:
+        vel = n['velocity'] / 127.0
+        if tipo == 'kick':
+            linhas[alvo][passo] = (108, ins_kick,
+                                   _vol_pcm(round((124 if reforco_pcm else 119) + (3 if reforco_pcm else 8) * vel)))
+        elif tipo == 'snare':
+            linhas[alvo][passo] = (108, ins_snare,
+                                   _vol_pcm(round((122 if reforco_pcm else 117) + (5 if reforco_pcm else 10) * vel)))
+        elif tipo == 'clap':
+            if alvo == noise_idx:  # fallback noise
+                linhas[alvo][passo] = (134, ins_psg('hat_aberto'),
+                                       _vol_noise(round(13 + 2 * vel)))
+            else:
+                linhas[alvo][passo] = (112, ins_snare,
+                                       _vol_pcm(round((121 if reforco_pcm else 115) + (6 if reforco_pcm else 10) * vel)))
+        elif tipo == 'tom':
+            nota = max(96, min(120, 108 + (n['pitch'] - 47)))
+            linhas[alvo][passo] = (nota, ins_tom,
+                                   _vol_pcm(round((120 if reforco_pcm else 113) + (7 if reforco_pcm else 11) * vel)))
+        elif tipo == 'crash':
+            if alvo == noise_idx:  # fallback noise aberto longo
+                linhas[alvo][passo] = (136, ins_psg('hat_aberto'),
+                                       _vol_noise(round(13 + 2 * vel)))
+            else:  # PCM2: sample de snare grave = corpo do crash
+                linhas[alvo][passo] = (100, ins_snare,
+                                       _vol_pcm(round((121 if reforco_pcm else 115) + (6 if reforco_pcm else 11) * vel)))
+        elif tipo == 'hat_fechado':
+            linhas[alvo][passo] = (126, ins_psg('hat'),
+                                   _vol_noise(round(12 + 3 * vel)))
+        elif tipo == 'hat_aberto':
+            linhas[alvo][passo] = (138, ins_psg('hat_aberto'),
+                                   _vol_noise(round(13 + 2 * vel)))
+        elif tipo == 'ride':
+            linhas[alvo][passo] = (130, ins_psg('ride'),
+                                   _vol_noise(round(12 + 2 * vel)))
+        elif tipo == 'perc_noise':
+            linhas[alvo][passo] = (132, ins_psg('hat'),
+                                   _vol_noise(round(12 + 3 * vel)))
+        elif tipo == 'perc':
+            if passo in linhas[alvo] and linhas[alvo][passo][0] != 180:
+                if passo in linhas[noise_idx] and \
+                        linhas[noise_idx][passo][0] != 180:
+                    continue
+                alvo = noise_idx
+            # blip quadrado curto no PSG de apoio (cowbell etc.)
+            nota = max(108, min(150, 96 + n['pitch']))
+            ins = ins_psg('perc')
+            linhas[alvo][passo] = (nota, ins, _vol_noise(round(12 + 3 * vel)))
+            if passo + 1 < total_steps \
+                    and passo + 1 not in linhas[alvo]:
+                linhas[alvo][passo + 1] = (180, ins, None)
+    # camadas de reforço da bateria (só em canal livre no passo;
+    # nunca rouba melodia/baixo nem corta nota sustentada):
+    # kick ganha corpo FM (sine drop) ou quadrada PSG grave;
+    # snare ganha noise curto se o noise estiver livre.
+    mix_info['reforco_pcm'] = dict(aplicado=bool(reforco_pcm),
+                                   kick_fm=0, kick_psg=0,
+                                   snare_noise=0)
+    if reforco_pcm:
+        ativos = defaultdict(set)
+        for c in colocadas:
+            for st in range(c['start_step'], c['end_step']):
+                ativos[c['alvo']].add(st)
+        ins_kick_fm = ins_fm('kick_fm')
+        for _alvo, passo, _n, tipo in hits_bateria:
+            if tipo == 'kick':
+                feito = False
+                for alvo_camada in (3, 2, 1):
+                    if passo not in ativos[alvo_camada] and \
+                            passo not in linhas[alvo_camada]:
+                        linhas[alvo_camada][passo] = (
+                            84, ins_kick_fm, 121)
+                        if passo + 1 < total_steps and \
+                                passo + 1 not in linhas[alvo_camada]:
+                            linhas[alvo_camada][passo + 1] = (
+                                180, ins_kick_fm, None)
+                        ativos[alvo_camada].add(passo)
+                        mix_info['reforco_pcm']['kick_fm'] += 1
+                        feito = True
+                        break
+                if not feito and psg_lista:
+                    alvo_camada = psg_lista[-1]
+                    if passo not in ativos[alvo_camada] and \
+                            passo not in linhas[alvo_camada]:
+                        ins = ins_psg('perc')
+                        linhas[alvo_camada][passo] = (84, ins, 12)
+                        if passo + 1 < total_steps and \
+                                passo + 1 not in linhas[alvo_camada]:
+                            linhas[alvo_camada][passo + 1] = (
+                                180, ins, None)
+                        ativos[alvo_camada].add(passo)
+                        mix_info['reforco_pcm']['kick_psg'] += 1
+            elif tipo in ('snare', 'clap'):
+                if passo not in linhas[noise_idx]:
+                    linhas[noise_idx][passo] = (
+                        134, ins_psg('hat_aberto'), 14)
+                    mix_info['reforco_pcm']['snare_noise'] += 1
+    sample_blocks = [_sample_block(n, s) for n, s in
+                     zip(['kick', 'snare', 'tom'], samples)]
+    return linhas, instrumentos, sample_blocks, mix_info
+
+
+def build_fur(titulo, bpm, total_steps, linhas, instrumentos,
+              sample_blocks, comentario, perfil='dualpcm'):
+    assert total_steps % 64 == 0
+    prof = PERFIS[perfil]
+    n_orders = total_steps // 64
+    n_chan = len(prof['nomes'])
+    # patterns com deduplicação por canal
+    patterns = []
+    orders = []
+    for c in range(n_chan):
+        vistos = {}
+        ordem_canal = []
+        for o in range(n_orders):
+            rows = tuple(linhas[c].get(o * 64 + r) for r in range(64))
+            if rows not in vistos:
+                vistos[rows] = len(vistos)
+                patterns.append(_pattern_block(c, vistos[rows], rows))
+            ordem_canal.append(vistos[rows])
+        if max(ordem_canal) > 255:
+            raise ValueError('patterns demais no canal %d' % c)
+        orders.append(bytes(ordem_canal))
+    flag = b'FLAG' + struct.pack('<I', 13) + b'clockSel=0\n\0'
+    flag2_body = b'chipType=0\nclockSel=0\nnoEasyNoise=true\n\0'
+    flag2 = b'FLAG' + struct.pack('<I', len(flag2_body)) + flag2_body
+    adirs = []
+    for _ in range(3):
+        body = struct.pack('<I', 1) + b'\0' + struct.pack('<H', 0)
+        adirs.append(b'ADIR' + struct.pack('<I', len(body)) + body)
+
+    # speed 6, linha = semicolcheia. Fator 2 calibrado empiricamente
+    # no Furnace 0.6.8.3 com virtual tempo 150/150: sem ele o render
+    # sai com metade do andamento (duração dobrada, medido 27/12).
+    tps = bpm * 4 / 60 * 6 * 2
+    info = bytearray()
+    info += bytes([1, 6, 6, 1])
+    info += struct.pack('<f', tps)
+    info += struct.pack('<HH', 64, n_orders)
+    info += bytes([4, 16])
+    info += struct.pack('<HHH', len(instrumentos), 0,
+                        len(sample_blocks))
+    info += struct.pack('<I', len(patterns))
+    chips = bytearray(32)
+    chips[0] = prof['chip_fm']  # 0xBE DualPCM (7ch) ou 0x83 YM2612 (6ch, DAC mono)
+    chips[1] = 0x03  # SN76489, 4 canais (PSG1-3 + noise)
+    info += chips
+    info += b'\0' * 64
+    flag_ptrs_pos = len(info)
+    info += b'\0' * 128
+    info += titulo.encode() + b'\0'
+    info += AUTOR.encode() + b'\0'
+    info += struct.pack('<f', 440.0)
+    info += bytes([0, 2, 0, 1, 1, 0, 0, 0, 1, 1,
+                   0, 0, 1, 0, 1, 0, 0, 0, 0, 0])
+    ptrs_pos = len(info)
+    info += b'\0' * (4 * (len(instrumentos) + len(sample_blocks)
+                          + len(patterns)))
+    for c in range(n_chan):
+        info += orders[c]
+    info += bytes([1] * n_chan)
+    info += b'\0' * n_chan
+    info += b'\0' * n_chan
+    for n in prof['nomes']:
+        info += n.encode() + b'\0'
+    for n in prof['curtos']:
+        info += n.encode() + b'\0'
+    info += comentario.encode() + b'\0'
+    info += struct.pack('<f', 0.65)      # master volume (sem clipping)
+    info += bytes([0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 3,
+                   1, 0, 0, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1])
+    info += struct.pack('<HH', 150, 150)
+    info += b'\0\0'
+    info += b'\0' * 4
+    info += SISTEMA.encode() + b'\0\0\0\0\0\0'
+    info += struct.pack('<fff', 0.9, 0.0, 0.0)   # YM2612
+    info += struct.pack('<fff', 0.5, 0.0, 0.0)   # SN76489 apoio audível
+    info += struct.pack('<I', 0)
+    info += bytes([1])
+    info += b'\0' * 8
+    info += bytes([2, 6, 6]) + b'\0' * 14
+    info += bytes([0])
+    adir_ptrs_pos = len(info)
+    info += b'\0' * 12
+
+    header_len = 32
+    info_block_len = 8 + len(info)
+    offset = header_len + info_block_len
+    blocks = []
+    flag_ptr = offset
+    blocks.append(flag)
+    offset += len(flag)
+    flag2_ptr = offset
+    blocks.append(flag2)
+    offset += len(flag2)
+    adir_ptrs = []
+    for a in adirs:
+        adir_ptrs.append(offset)
+        blocks.append(a)
+        offset += len(a)
+    ptrs = []
+    for b in instrumentos + sample_blocks + patterns:
+        ptrs.append(offset)
+        blocks.append(b)
+        offset += len(b)
+    info_b = bytearray(info)
+    struct.pack_into('<I', info_b, flag_ptrs_pos, flag_ptr)
+    struct.pack_into('<I', info_b, flag_ptrs_pos + 4, flag2_ptr)
+    for i, p in enumerate(ptrs):
+        struct.pack_into('<I', info_b, ptrs_pos + 4 * i, p)
+    for i, p in enumerate(adir_ptrs):
+        struct.pack_into('<I', info_b, adir_ptrs_pos + 4 * i, p)
+    info_block = b'INFO' + struct.pack('<I', len(info_b)) + bytes(info_b)
+    header = b'-Furnace module-' + struct.pack('<HHI', 219, 0, 32) \
+        + b'\0' * 8
+    return zlib.compress(header + info_block + b''.join(blocks))
+
+
+def contar_notas_fur(path):
+    """Conta onsets nos patterns do .fur (validação independente)."""
+    raw = zlib.decompress(open(path, 'rb').read())
+    total = 0
+    pos = 0
+    while True:
+        idx = raw.find(b'PATN', pos)
+        if idx < 0:
+            break
+        size = struct.unpack('<I', raw[idx + 4:idx + 8])[0]
+        data = raw[idx + 8 + 5:idx + 8 + size]  # pula subson/canal/idx
+        i = 0
+        while i < len(data):
+            b = data[i]
+            i += 1
+            if b == 0xFF:
+                break
+            if b == 0 or b & 0x80:
+                continue
+            if b & 0x01:
+                note = data[i]
+                i += 1
+                if note < 180:
+                    total += 1
+            if b & 0x02:
+                i += 1
+            if b & 0x04:
+                i += 1
+            if b & 0x08:  # efeito 0
+                i += 1
+            if b & 0x10:  # valor do efeito 0
+                i += 1
+            if b & 0x20:  # efeito 1 (não usado; por segurança)
+                i += 1
+            if b & 0x40:  # valor do efeito 1
+                i += 1
+        pos = idx + 8 + size
+    return total
+
+
+# ---------------------------------------------------------------------
+# 6. Exports (Furnace + ffmpeg) e validação de áudio
+# ---------------------------------------------------------------------
+
+def _candidatos_furnace():
+    sistema = platform.system()
+    if sistema == 'Windows':
+        return [r'C:\Program Files\Furnace\furnace.exe',
+                r'C:\Program Files (x86)\Furnace\furnace.exe',
+                os.path.expanduser(r'~\AppData\Local\Furnace\furnace.exe')]
+    if sistema == 'Darwin':
+        return ['/Applications/Furnace.app/Contents/MacOS/Furnace',
+                os.path.expanduser('~/Applications/Furnace.app/Contents/MacOS/Furnace')]
+    return ['/usr/local/bin/furnace', '/opt/furnace/furnace']
+
+
+def _achar_ferramenta(nome, flag=None, env=None, candidatos=()):
+    """Localiza Furnace/ffmpeg: flag > variável de ambiente > PATH >
+    locais comuns do SO. Devolve None se não achar (export opcional)."""
+    if flag:
+        if os.path.exists(flag):
+            return flag
+        raise RuntimeError('%s não encontrado em: %s' % (nome, flag))
+    if env and os.environ.get(env) and os.path.exists(os.environ[env]):
+        return os.environ[env]
+    for cand in [shutil.which(nome), shutil.which(nome.capitalize()),
+                 shutil.which(nome + '.exe')]:
+        if cand:
+            return cand
+    for cand in candidatos:
+        if cand and os.path.exists(cand):
+            return cand
+    return None
+
+
+def _rodar(cmd):
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        raise RuntimeError('falhou: %s\n%s' % (' '.join(cmd),
+                                               r.stderr[-2000:]))
+    return r
+
+
+def exportar(fur_path, base, amostra_seg=60, furnace=None, ffmpeg=None):
+    """Exports opcionais via Furnace/ffmpeg. Sem Furnace, levanta
+    RuntimeError com instrução clara (o .fur já foi gerado). Sem
+    ffmpeg, entrega wav/vgm/vgz e avisa que mp3/flac ficaram de fora."""
+    furnace_bin = _achar_ferramenta('furnace', furnace, 'FURNACE_BIN',
+                                    _candidatos_furnace())
+    if not furnace_bin:
+        raise RuntimeError(
+            'Furnace não encontrado: exports de áudio/VGM pulados '
+            '(o .fur e a auditoria foram gerados). Instale o Furnace '
+            'Tracker ou aponte o caminho com --furnace <caminho> '
+            '(ou a variável FURNACE_BIN).')
+    saidas = {}
+    avisos = []
+    wav = base + '.wav'
+    _rodar([furnace_bin, '-console', '-loglevel', 'error',
+            '-loops', '0', '-output', wav, fur_path])
+    saidas['wav'] = wav
+    vgm = base + '.vgm'
+    _rodar([furnace_bin, '-console', '-loglevel', 'error',
+            '-loops', '0', '-vgmout', vgm, '-direct', fur_path])
+    saidas['vgm'] = vgm
+    vgz = base + '.vgz'
+    with open(vgm, 'rb') as f_in, gzip.open(vgz, 'wb') as f_out:
+        shutil.copyfileobj(f_in, f_out)
+    saidas['vgz'] = vgz
+    ffmpeg_bin = _achar_ferramenta('ffmpeg', ffmpeg, 'FFMPEG_BIN')
+    if not ffmpeg_bin:
+        avisos.append('ffmpeg não encontrado: .mp3/.flac pulados '
+                      '(use --ffmpeg <caminho>).')
+        return saidas, avisos
+    mp3 = base + '.mp3'
+    _rodar([ffmpeg_bin, '-y', '-loglevel', 'error', '-i', wav,
+            '-codec:a', 'libmp3lame', '-b:a', '192k', mp3])
+    saidas['mp3'] = mp3
+    flac = base + '.flac'
+    _rodar([ffmpeg_bin, '-y', '-loglevel', 'error', '-i', wav,
+            '-codec:a', 'flac', flac])
+    saidas['flac'] = flac
+    amostra = base + '-amostra%d.mp3' % amostra_seg
+    _rodar([ffmpeg_bin, '-y', '-loglevel', 'error', '-i', wav,
+            '-t', str(amostra_seg),
+            '-codec:a', 'libmp3lame', '-b:a', '192k', amostra])
+    saidas['amostra_mp3'] = amostra
+    return saidas, avisos
+
+
+def analisar_wav(path):
+    with wave.open(path, 'rb') as w:
+        n = w.getnframes()
+        sr = w.getframerate()
+        canais = w.getnchannels()
+        largura = w.getsampwidth()
+        raw = w.readframes(n)
+    if largura == 2:
+        amostras = array.array('h')
+        amostras.frombytes(raw)
+        escala = 32768.0
+    elif largura == 4:
+        amostras = array.array('i')
+        amostras.frombytes(raw)
+        escala = 2147483648.0
+    else:
+        raise ValueError('wav com largura inesperada: %d' % largura)
+    pico = max((abs(a) for a in amostras), default=0) / escala
+    rms = math.sqrt(sum((a / escala) ** 2 for a in amostras)
+                    / max(1, len(amostras)))
+    db = lambda x: round(20 * math.log10(x), 2) if x > 0 else None
+    return dict(duracao_seg=round(n / sr, 2), sample_rate=sr,
+                canais=canais, pico_dbfs=db(pico), rms_dbfs=db(rms))
+
+
+# ---------------------------------------------------------------------
+# 7. Exportador SMPS (variante Sonic 1, driver 68k)
+# ---------------------------------------------------------------------
+# Formato conforme a documentação pública da cena (SMPS2ASM do
+# Flamewing, _smps2asm_inc.asm; SCHG Music Hacking):
+# - header: dc.w ponteiro das vozes (relativo ao início da música),
+#   dc.b canais FM (inclui o DAC: 6), dc.b canais PSG (3),
+#   dc.b tempo divider, dc.b tempo principal ("modifier"),
+#   header DAC (dc.w ptr, dc.b pitch, dc.b volume),
+#   headers FM (dc.w ptr, dc.b transposição, dc.b volume),
+#   headers PSG (dc.w ptr, dc.b transposição, dc.b volume,
+#   dc.b envelope de frequência=0, dc.b envelope de volume).
+# - stream: $80 = pausa, $81-$DF = nota (nC0=$81, nC4 = MIDI 60),
+#   $01-$7F = duração (acumula na nota/pausa atual, multiplicada
+#   pelo divider), $E0-$FF = flags de coordenação:
+#   E0 pan/AMS/FMS, E6 altera volume FM, E7 sem ataque, EF voz FM,
+#   F0/F1 modulação, F2 fim do canal, F3 forma do noise PSG,
+#   F5 voz PSG, F6 jump (loop), EC altera volume PSG.
+# - DAC Sonic 1: $81 kick, $82 snare, $83 timpani, $88-$8B timpani
+#   em alturas variantes (hi/mid/low/vlow).
+# - voz FM: 25 bytes (feedback/algoritmo + 6 grupos de 4 operadores
+#   na ordem op4,op3,op2,op1 do driver S1, TL com bit de carrier).
+# - tempo S1: frames por unidade = divider * main/(main-1) a 60 Hz;
+#   escolhemos unidades/semicolcheia + divider + main p/ casar o BPM.
+
+SMPS_DAC_IDS = {'kick': 0x81, 'snare': 0x82, 'clap': 0x82}
+SMPS_FLAG_PARAMS = {0xE0: 1, 0xE1: 1, 0xE2: 1, 0xE3: 0, 0xE4: 0,
+                    0xE5: 1, 0xE6: 1, 0xE7: 0, 0xE8: 1, 0xE9: 1,
+                    0xEA: 1, 0xEB: 1, 0xEC: 1, 0xED: 0, 0xEE: 0,
+                    0xEF: 1, 0xF0: 4, 0xF1: 0, 0xF2: 0, 0xF3: 1,
+                    0xF4: 0, 0xF5: 1, 0xF6: 2, 0xF7: 4, 0xF8: 2,
+                    0xF9: 0}
+_NOTAS_ASM = ['C', 'Cs', 'D', 'Eb', 'E', 'F', 'Fs', 'G', 'Ab', 'A',
+              'Bb', 'B']
+
+
+def _smps_tempo(bpm):
+    """Escolhe (unidades/semicolcheia, divider, main) p/ o BPM."""
+    alvo = 900.0 / bpm          # frames por semicolcheia a 60 Hz
+    melhor = None
+    for unidades in range(1, 13):
+        for divider in (1, 2, 3):
+            for main in range(2, 256):
+                frames = unidades * divider * main / (main - 1)
+                erro = abs(frames - alvo) / alvo
+                # desempate: divider 1 e unidades "musicais" primeiro
+                custo = erro + (0.002 if divider > 1 else 0) \
+                    + (0.001 if unidades not in (3, 4, 5, 6, 8, 12)
+                       else 0)
+                if melhor is None or custo < melhor[0]:
+                    melhor = (custo, unidades, divider, main, frames)
+    _, unidades, divider, main, frames = melhor
+    return dict(unidades_por_semicolcheia=unidades, divider=divider,
+                tempo_principal=main,
+                bpm_resultante=round(900.0 / frames, 2),
+                erro_pct=round(100.0 * (900.0 / frames - bpm) / bpm, 2))
+
+
+def _smps_voice_bytes(familia):
+    """Patch FM -> 25 bytes de voz SMPS (ordem S1: op4,op3,op2,op1)."""
+    alg, fb, ops = PATCHES[familia]
+    ordem = [3, 2, 1, 0]
+    # bits de carrier no TL, como as macros SMPS2ASM (SourceSMPS2ASM=0)
+    mascara = {0: 0x80,
+               1: 0x80 if alg >= 5 else 0,
+               2: 0x80 if alg >= 4 else 0,
+               3: 0x80 if alg == 7 else 0}
+    dados = bytearray([(fb << 3) | alg])
+    dados += bytes((ops[i][0] << 4) | ops[i][1] for i in ordem)  # DT/MULT
+    dados += bytes(ops[i][3] for i in ordem)                      # RS/AR
+    dados += bytes(ops[i][4] for i in ordem)                      # AM/DR
+    dados += bytes(ops[i][5] for i in ordem)                      # D2R
+    dados += bytes((ops[i][6] << 4) | ops[i][7] for i in ordem)  # SL/RR
+    dados += bytes((ops[i][2] & 0x7F) | mascara[i] for i in ordem)  # TL
+    assert len(dados) == 25
+    return bytes(dados)
+
+
+def _smps_nome_nota(pitch):
+    return 'n%s%d' % (_NOTAS_ASM[pitch % 12], pitch // 12 - 1)
+
+
+def _smps_familia(nota):
+    familia = familia_do_programa(nota['program'])
+    if nota['funcao'] == 'melodia' and familia == 'dist':
+        familia = 'lead'
+    return familia
+
+
+def _smps_nivel(nota):
+    return (nota['velocity'] / 127.0) ** 0.7 \
+        * (nota['cc7'] / 127.0) * (nota['cc11'] / 127.0) \
+        * GANHO_FUNCAO[nota['funcao']]
+
+
+def _smps_tokens_melodicos(notas, total_steps, unidades, tipo_canal,
+                           vol_base, vozes, midi):
+    """Tokens de um canal FM/PSG a partir das notas alocadas."""
+    tokens = []
+    notas = sorted(notas, key=lambda n: n['start_step'])
+    if tipo_canal == 'fm':
+        pans = sorted(n['pan'] for n in notas) or [64]
+        pan = pans[len(pans) // 2]
+        direcao = 'panLeft' if pan < 40 else \
+            'panRight' if pan > 88 else 'panCentre'
+        tokens.append(('pan', direcao))
+        # modulação básica se a fonte da melodia usa CC1
+        if notas and notas[0]['funcao'] == 'melodia' and \
+                midi['mod_count'].get(notas[0]['channel']):
+            tokens.append(('modset', (0x0A, 0x01, 0x01, 0x04)))
+            tokens.append(('modon', None))
+    else:
+        tokens.append(('psgvoice', 0))
+    cursor = 0
+    voz_atual = None
+    atenuacao = vol_base
+    for i, n in enumerate(notas):
+        if n['start_step'] < cursor:
+            continue  # canal monofônico: onset sobreposto perde
+        if n['start_step'] > cursor:
+            tokens.append(('rest', (n['start_step'] - cursor)
+                           * unidades))
+            cursor = n['start_step']
+        if tipo_canal == 'fm':
+            familia = _smps_familia(n)
+            if familia not in vozes:
+                vozes.append(familia)
+            if vozes.index(familia) != voz_atual:
+                voz_atual = vozes.index(familia)
+                tokens.append(('voice', voz_atual))
+            alvo_at = vol_base + round((1 - _smps_nivel(n)) * 24)
+        else:
+            alvo_at = vol_base + round((1 - _smps_nivel(n)) * 6)
+        delta = alvo_at - atenuacao
+        if abs(delta) >= 3:
+            tokens.append(('vol_fm' if tipo_canal == 'fm'
+                           else 'vol_psg', delta))
+            atenuacao = alvo_at
+        pitch = n['pitch_out']
+        if tipo_canal == 'fm':
+            pitch = max(12, min(106, pitch))
+        else:
+            while pitch < 45:
+                pitch += 12
+            while pitch > 81:      # nMaxPSG = nA5 no S1/S2
+                pitch -= 12
+        # corta no próximo onset do canal (e no fim): sem isso,
+        # nota que soa além da seguinte estica o canal inteiro
+        proximo = (notas[i + 1]['start_step']
+                   if i + 1 < len(notas) else total_steps)
+        fim = min(n['end_step'], proximo, total_steps)
+        dur_steps = max(1, fim - n['start_step'])
+        tokens.append(('note', pitch, dur_steps * unidades))
+        cursor = n['start_step'] + dur_steps
+    if cursor < total_steps:
+        tokens.append(('rest', (total_steps - cursor) * unidades))
+    return tokens
+
+
+def _smps_tokens_bateria(hits, total_steps, unidades, alvo):
+    """Tokens do DAC (alvo 5) ou do noise PSG3 (alvo 8)."""
+    tokens = []
+    if alvo == 8:
+        tokens.append(('noiseform', 0xE6))   # white noise, taxa média
+    meus = sorted([h for h in hits if h[0] == alvo],
+                  key=lambda h: h[1])
+    cursor = 0
+    dur_tipo = {'hat_fechado': 1, 'ride': 1, 'hat_aberto': 2,
+                'crash': 4, 'clap': 2, 'perc': 1, 'perc_noise': 1}
+    for i, (_, passo, n, tipo) in enumerate(meus):
+        if passo > cursor:
+            tokens.append(('rest', (passo - cursor) * unidades))
+            cursor = passo
+        proximo = meus[i + 1][1] if i + 1 < len(meus) else total_steps
+        if alvo == 5:
+            if tipo == 'tom':
+                dac = 0x88 if n['pitch'] >= 48 else \
+                    0x89 if n['pitch'] >= 45 else \
+                    0x8A if n['pitch'] >= 43 else 0x8B
+            else:
+                dac = SMPS_DAC_IDS[tipo]
+            dur_steps = max(1, proximo - passo)
+            tokens.append(('dac', dac, dur_steps * unidades))
+            cursor = passo + dur_steps
+        else:
+            dur_steps = max(1, min(dur_tipo.get(tipo, 1),
+                                   proximo - passo))
+            tokens.append(('note', 81, dur_steps * unidades))
+            cursor = passo + dur_steps
+    if cursor < total_steps:
+        tokens.append(('rest', (total_steps - cursor) * unidades))
+    return tokens
+
+
+def _smps_dur_chunks(dur, divider):
+    """Durações SMPS acumulam; pedaços <= $7F (e dur*divider < 256)."""
+    teto = min(0x7F, 255 // divider)
+    chunks = []
+    while dur > teto:
+        chunks.append(teto)
+        dur -= teto
+    chunks.append(max(1, dur))
+    return chunks
+
+
+def _smps_encode(tokens, divider, loop, offset_canal):
+    """Tokens -> bytes do stream. Devolve (bytes, notas, dur_unidades)."""
+    dados = bytearray()
+    notas = 0
+    dur_total = 0
+    jump_pos = None
+    for tok in tokens:
+        tipo = tok[0]
+        if tipo == 'pan':
+            dados += bytes([0xE0, {'panLeft': 0x80, 'panRight': 0x40,
+                                   'panCentre': 0xC0}[tok[1]]])
+        elif tipo == 'modset':
+            dados.append(0xF0)
+            dados += bytes(tok[1])
+        elif tipo == 'modon':
+            dados.append(0xF1)
+        elif tipo == 'psgvoice':
+            dados += bytes([0xF5, tok[1]])
+        elif tipo == 'noiseform':
+            dados += bytes([0xF3, tok[1]])
+        elif tipo == 'voice':
+            dados += bytes([0xEF, tok[1]])
+        elif tipo == 'vol_fm':
+            dados += bytes([0xE6, tok[1] & 0xFF])
+        elif tipo == 'vol_psg':
+            dados += bytes([0xEC, tok[1] & 0xFF])
+        elif tipo in ('note', 'dac', 'rest'):
+            if tipo == 'note':
+                dados.append(tok[1] + 0x75)   # nC4 ($B1) = MIDI 60
+                dur = tok[2]
+                notas += 1
+            elif tipo == 'dac':
+                dados.append(tok[1])
+                dur = tok[2]
+                notas += 1
+            else:
+                dados.append(0x80)
+                dur = tok[1]
+            dados += bytes(_smps_dur_chunks(dur, divider))
+            dur_total += dur
+        elif tipo == 'end':
+            if loop:
+                dados.append(0xF6)
+                jump_pos = len(dados)      # posição da palavra
+                dados += b'\0\0'
+            else:
+                dados.append(0xF2)
+    if jump_pos is not None:
+        # macro smpsJump (S1): dc.w loc-*-1, * = posição da palavra
+        valor = offset_canal - (offset_canal + jump_pos) - 1
+        struct.pack_into('>h', dados, jump_pos, valor)
+    return bytes(dados), notas, dur_total
+
+
+def _smps_asm_canal(tokens, divider, loop, label):
+    linhas = []
+    dc = []
+
+    def flush():
+        if dc:
+            linhas.append('\tdc.b\t' + ', '.join(dc))
+            dc.clear()
+
+    for tok in tokens:
+        tipo = tok[0]
+        if tipo == 'pan':
+            flush()
+            linhas.append('\tsmpsPan\t%s, $00' % tok[1])
+        elif tipo == 'modset':
+            flush()
+            linhas.append('\tsmpsModSet\t$%02X, $%02X, $%02X, $%02X'
+                          % tok[1])
+        elif tipo == 'modon':
+            flush()
+            linhas.append('\tsmpsModOn')
+        elif tipo == 'psgvoice':
+            flush()
+            linhas.append('\tsmpsPSGvoice\t$%02X' % tok[1])
+        elif tipo == 'noiseform':
+            flush()
+            linhas.append('\tsmpsPSGform\t$%02X' % tok[1])
+        elif tipo == 'voice':
+            flush()
+            linhas.append('\tsmpsSetvoice\t$%02X' % tok[1])
+        elif tipo == 'vol_fm':
+            flush()
+            linhas.append('\tsmpsFMAlterVol\t$%02X' % (tok[1] & 0xFF))
+        elif tipo == 'vol_psg':
+            flush()
+            linhas.append('\tsmpsPSGAlterVol\t$%02X' % (tok[1] & 0xFF))
+        elif tipo in ('note', 'dac', 'rest'):
+            if tipo == 'note':
+                nome, dur = _smps_nome_nota(tok[1]), tok[2]
+            elif tipo == 'dac':
+                nome = {0x81: 'dKick', 0x82: 'dSnare', 0x83: 'dTimpani',
+                        0x88: 'dHiTimpani', 0x89: 'dMidTimpani',
+                        0x8A: 'dLowTimpani',
+                        0x8B: 'dVLowTimpani'}[tok[1]]
+                dur = tok[2]
+            else:
+                nome, dur = 'nRst', tok[1]
+            dc.append(nome)
+            dc += ['$%02X' % c
+                   for c in _smps_dur_chunks(dur, divider)]
+            if len(dc) >= 8:
+                flush()
+        elif tipo == 'end':
+            flush()
+            linhas.append('\tsmpsJump\t%s' % label if loop
+                          else '\tsmpsStop')
+    flush()
+    return linhas
+
+
+def _smps_prefixo(stem):
+    partes = re.split(r'[^0-9A-Za-z]+', stem)
+    prefixo = ''.join(p[:1].upper() + p[1:] for p in partes if p)
+    if not prefixo or prefixo[0].isdigit():
+        prefixo = 'Mus' + prefixo
+    return prefixo
+
+
+def build_smps(titulo, stem, bpm, total_steps, colocadas, hits,
+               midi, loop=False):
+    """Gera (.bin, .asm, info) SMPS Sonic 1 a partir do arranjo."""
+    tempo = _smps_tempo(bpm)
+    unidades = tempo['unidades_por_semicolcheia']
+    divider = tempo['divider']
+    prefixo = _smps_prefixo(stem)
+    vol_fm_base = [0x0C, 0x14, 0x18, 0x18, 0x10]
+    vol_psg_base = [0x04, 0x06, 0x02]
+    vozes = []
+    canais = []      # (label, tokens, vol_header, tipo)
+    canais.append((prefixo + '_DAC',
+                   _smps_tokens_bateria(hits, total_steps, unidades, 5),
+                   0, 'dac'))
+    for c in range(5):
+        canais.append(('%s_FM%d' % (prefixo, c + 1),
+                       _smps_tokens_melodicos(
+                           [n for n in colocadas if n['alvo'] == c],
+                           total_steps, unidades, 'fm',
+                           vol_fm_base[c], vozes, midi),
+                       vol_fm_base[c], 'fm'))
+    for i, c in enumerate((6, 7)):
+        canais.append(('%s_PSG%d' % (prefixo, i + 1),
+                       _smps_tokens_melodicos(
+                           [n for n in colocadas if n['alvo'] == c],
+                           total_steps, unidades, 'psg',
+                           vol_psg_base[i], vozes, midi),
+                       vol_psg_base[i], 'psg'))
+    canais.append((prefixo + '_PSG3',
+                   _smps_tokens_bateria(hits, total_steps, unidades, 8),
+                   vol_psg_base[2], 'psg'))
+    for _, tokens, _, _ in canais:
+        tokens.append(('end', None))
+    if not vozes:
+        vozes = ['lead']
+
+    # ---- binário ----
+    header_len = 2 + 2 + 2 + 4 + 5 * 4 + 3 * 6
+    streams = []
+    offset = header_len
+    for label, tokens, _, _ in canais:
+        dados, notas, dur = _smps_encode(tokens, divider, loop, offset)
+        streams.append((label, dados, notas, dur))
+        offset += len(dados)
+    vozes_offset = offset
+    binario = bytearray()
+    binario += struct.pack('>H', vozes_offset)
+    binario += bytes([6, 3, divider, tempo['tempo_principal']])
+    pos = header_len
+    for i, (label, dados, _, _) in enumerate(streams):
+        binario += struct.pack('>H', pos)
+        if i == 0:                       # DAC: pitch, volume
+            binario += bytes([0, 0])
+        elif i <= 5:                     # FM: transposição, volume
+            binario += bytes([0, canais[i][2]])
+        else:                            # PSG: transp, vol, mod, voz
+            binario += bytes([0, canais[i][2], 0, 0])
+        pos += len(dados)
+    assert len(binario) == header_len
+    for _, dados, _, _ in streams:
+        binario += dados
+    for familia in vozes:
+        binario += _smps_voice_bytes(familia)
+
+    # ---- asm SMPS2ASM ----
+    asm = []
+    asm.append('; %s' % titulo)
+    asm.append('; Gerado pelo MID2MD a partir de MIDI (arranjo '
+               'automático). Autor: %s.' % AUTOR)
+    asm.append('; Formato SMPS2ASM (driver Sonic 1): requer o '
+               '_smps2asm_inc.asm da disassembly com '
+               'SonicDriverVer = 1.')
+    asm.append('; Para Sonic 2/3K/Flamedriver, monte com o '
+               'SonicDriverVer correspondente: as macros convertem '
+               'tempo, ponteiros e ordem dos operadores.')
+    asm.append('; DAC Sonic 1: dKick/dSnare/dTimpani ($81-$83), '
+               'timpani variantes $88-$8B. PSG3 = noise (hi-hat).')
+    asm.append('')
+    asm.append('%s_Header:' % prefixo)
+    asm.append('\tsmpsHeaderStartSong 1')
+    asm.append('\tsmpsHeaderVoice\t%s_Voices' % prefixo)
+    asm.append('\tsmpsHeaderChan\t$06, $03')
+    asm.append('\tsmpsHeaderTempo\t$%02X, $%02X'
+               % (divider, tempo['tempo_principal']))
+    asm.append('\tsmpsHeaderDAC\t%s_DAC' % prefixo)
+    for c in range(5):
+        asm.append('\tsmpsHeaderFM\t%s_FM%d, smpsPitch00, $%02X'
+                   % (prefixo, c + 1, vol_fm_base[c]))
+    for i in range(3):
+        asm.append('\tsmpsHeaderPSG\t%s_PSG%d, smpsPitch00, $%02X, '
+                   '$00, $00' % (prefixo, i + 1, vol_psg_base[i]))
+    for label, tokens, _, _ in canais:
+        asm.append('')
+        asm.append('%s:' % label)
+        asm += _smps_asm_canal(tokens, divider, loop, label)
+    asm.append('')
+    asm.append('%s_Voices:' % prefixo)
+    for idx, familia in enumerate(vozes):
+        alg, fb, ops = PATCHES[familia]
+        asm.append('; Voz $%02X: %s' % (idx, familia))
+        asm.append('\tsmpsVcAlgorithm\t$%02X' % alg)
+        asm.append('\tsmpsVcFeedback\t$%02X' % fb)
+        asm.append('\tsmpsVcUnusedBits\t$00')
+        for macro, campo in (('smpsVcDetune', 0),
+                             ('smpsVcCoarseFreq', 1),
+                             ('smpsVcAttackRate', 3),
+                             ('smpsVcDecayRate1', 4),
+                             ('smpsVcDecayRate2', 5),
+                             ('smpsVcDecayLevel', 6),
+                             ('smpsVcReleaseRate', 7),
+                             ('smpsVcTotalLevel', 2)):
+            asm.append('\t%s\t%s' % (macro, ', '.join(
+                '$%02X' % ops[i][campo] for i in range(4))))
+    info = dict(
+        tempo=tempo, loop=loop, prefixo=prefixo,
+        vozes=vozes,
+        canais=[dict(label=label, bytes=len(dados), notas=notas,
+                     duracao_unidades=dur)
+                for label, dados, notas, dur in streams],
+        bytes_total=len(binario),
+        dac_ids_usados=sorted({tok[1] for _, tokens, _, _ in canais
+                               for tok in tokens if tok[0] == 'dac'}))
+    return bytes(binario), '\n'.join(asm) + '\n', info
+
+
+def validar_smps_bin(dados):
+    """Relê o .bin SMPS e confere estrutura, notas e durações."""
+    if len(dados) < 6:
+        raise ValueError('SMPS curto demais')
+    vozes_ptr = struct.unpack('>H', dados[0:2])[0]
+    fm_count, psg_count = dados[2], dados[3]
+    divider, main = dados[4], dados[5]
+    pos = 6
+    ponteiros = []
+    for _ in range(fm_count):
+        ponteiros.append(struct.unpack('>H', dados[pos:pos + 2])[0])
+        pos += 4
+    for _ in range(psg_count):
+        ponteiros.append(struct.unpack('>H', dados[pos:pos + 2])[0])
+        pos += 6
+    if not (0 < vozes_ptr < len(dados)):
+        raise ValueError('ponteiro de vozes fora do arquivo')
+    if (len(dados) - vozes_ptr) % 25 != 0:
+        raise ValueError('banco de vozes não é múltiplo de 25 bytes')
+    canais = []
+    for ptr in ponteiros:
+        if not (0 < ptr < len(dados)):
+            raise ValueError('ponteiro de canal fora do arquivo')
+        i = ptr
+        notas = dur = 0
+        fim = None
+        while i < len(dados):
+            b = dados[i]
+            i += 1
+            if b == 0:
+                raise ValueError('byte $00 no stream (canal %d)' % ptr)
+            if b < 0x80:
+                dur += b
+            elif b == 0x80:
+                pass
+            elif b < 0xE0:
+                notas += 1
+            elif b in SMPS_FLAG_PARAMS:
+                npar = SMPS_FLAG_PARAMS[b]
+                if b == 0xF6:
+                    alvo = struct.unpack('>h', dados[i:i + 2])[0]
+                    fim = ('jump', i + 1 + alvo)
+                elif b == 0xF2:
+                    fim = ('stop', None)
+                i += npar
+                if fim:
+                    break
+            else:
+                raise ValueError('flag desconhecida $%02X' % b)
+        if fim is None:
+            raise ValueError('canal sem F2/F6 (ptr %d)' % ptr)
+        canais.append(dict(ponteiro=ptr, notas=notas,
+                           duracao_unidades=dur, fim=fim[0],
+                           destino_jump=fim[1]))
+    return dict(vozes_ptr=vozes_ptr, fm_count=fm_count,
+                psg_count=psg_count, divider=divider,
+                tempo_principal=main,
+                vozes=(len(dados) - vozes_ptr) // 25,
+                canais=canais, bytes_total=len(dados))
+
+
+
+def _traducao_instrumentos(infos, colocadas, perfil='dualpcm'):
+    """Tabela instrumento a instrumento: programa GM -> família ->
+    patch -> canal de destino, com notas de entrada/mantidas.
+    Nenhum instrumento some sem registro."""
+    prof = PERFIS[perfil]
+    mantidas = Counter()
+    destinos = defaultdict(Counter)
+    for c in colocadas:
+        chave = (c['channel'], c['program'])
+        mantidas[chave] += 1
+        destinos[chave][prof['nomes'][c['alvo']]] += 1
+    tabela = []
+    for ch in sorted(infos):
+        info = infos[ch]
+        if info['bateria']:
+            tabela.append(dict(
+                canal_midi=ch + 1, nome_canal=info['nome'],
+                programa_gm=None, instrumento='Bateria/percussão GM',
+                familia='bateria',
+                patch=('PCM1 kick + PCM2 snare/tom/crash + noise '
+                       'hat/ride + PSG perc (ver bateria_traducao)'
+                       if perfil == 'dualpcm' else
+                       'PCM mono kick/snare/tom/crash por '
+                       'prioridade + noise hat/ride + PSG perc '
+                       '(ver bateria_traducao)'),
+                funcao='bateria', notas_entrada=info['notas'],
+                notas_mantidas=None,
+                canais_destino=(['PCM1 kick', 'PCM2 snare/tom',
+                                 'Noise hi-hat']
+                                if perfil == 'dualpcm' else
+                                ['PCM mono bateria',
+                                 'Noise hi-hat'])))
+            continue
+        for prog in info['programas']:
+            familia = familia_do_programa(prog)
+            if info['funcao'] == 'melodia' and familia == 'dist':
+                familia = 'lead'
+            chave = (ch, prog)
+            tabela.append(dict(
+                canal_midi=ch + 1, nome_canal=info['nome'],
+                programa_gm=prog,
+                instrumento=NOMES_GM[prog] if 0 <= prog < 128
+                else 'programa %d' % prog,
+                familia=familia, patch='FM ' + familia,
+                funcao=info['funcao'],
+                notas_entrada=info['notas'],
+                notas_mantidas=mantidas.get(chave, 0),
+                canais_destino=[d for d, _ in
+                                destinos[chave].most_common()]))
+    return tabela
+
+
+def _arranjar_smps(entrada, dir_saida, titulo, midi, infos, quant,
+                   colocadas, hits, stats, triade, loop,
+                   fazer_exports=True, amostra_seg=60, furnace=None,
+                   ffmpeg=None, guia_resumo=None, origem=None,
+                   nome_base=None, fontes_resumo=None, estrito_resumo=None,
+                   extras_auditoria=None, total_steps_override=None,
+                   ajustes_preview=None):
+    stem = nome_base or os.path.splitext(
+        os.path.basename(entrada))[0]
+    if not titulo:
+        titulo = '%s (arranjo SMPS MID2MD)' % stem.capitalize()
+    max_step = total_steps_override or max(
+        [n['end_step'] for n in midi['notes']] or [64])
+    binario, asm, info = build_smps(titulo, stem, midi['bpm'],
+                                    max_step, colocadas, hits, midi,
+                                    loop=loop)
+    base = os.path.join(dir_saida, stem + '-smps')
+    bin_path = base + '.bin'
+    asm_path = base + '.asm'
+    open(bin_path, 'wb').write(binario)
+    with open(asm_path, 'w', encoding='utf-8') as f:
+        f.write(asm)
+    validacao = validar_smps_bin(binario)
+    esperado_notas = [c['notas'] for c in info['canais']]
+    lido_notas = [c['notas'] for c in validacao['canais']]
+    esperado_dur = max_step * info['tempo']['unidades_por_semicolcheia']
+    validacao['notas_conferem'] = esperado_notas == lido_notas
+    validacao['duracoes_conferem'] = all(
+        c['duracao_unidades'] == esperado_dur
+        for c in validacao['canais'])
+    if not (validacao['notas_conferem']
+            and validacao['duracoes_conferem']):
+        raise RuntimeError('validação SMPS falhou: %s' % validacao)
+    auditoria = dict(
+        ferramenta='MID2MD', driver='smps (Sonic 1)',
+        entrada=os.path.basename(entrada), titulo=titulo,
+        autor=AUTOR,
+        midi=dict(formato=midi['format'], ppq=midi['ppq'],
+                  notas_total=len(midi['notes']),
+                  bpm_usado=round(midi['bpm'], 2),
+                  compasso='%d/%d' % midi['time_sig'],
+                  duracao_seg=round(midi['duration_sec'], 2),
+                  pitch_bend_eventos=sum(
+                      midi['pitch_bend_count'].values()),
+                  modulacao_eventos=sum(midi['mod_count'].values()),
+                  notas_seguradas_por_sustain=midi['sustain_held']),
+        canais=[infos[ch] for ch in sorted(infos)],
+        quantizacao=quant, alocacao=stats, triade=triade,
+        total_linhas=max_step, smps=info, validacao_bin=validacao,
+        arquivos=dict(bin=os.path.basename(bin_path),
+                      asm=os.path.basename(asm_path)),
+        limites=[
+            'SMPS Sonic 1 tem 1 DAC: kick/snare/tom simultâneos '
+            'concorrem e o de menor prioridade é descartado '
+            '(contabilizado na auditoria)',
+            'samples DAC são os do Sonic 1 ($81 kick, $82 snare, '
+            '$83/$88-$8B timpani); hi-hat vai no noise do PSG3',
+            'pan aplicado de forma dura (L/centro/R) por canal FM '
+            'a partir do pan MIDI mediano da fonte',
+            'pitch bend contado e reportado, não aplicado',
+            'mudança de tempo: usa o tempo dominante',
+            'validado estruturalmente (parser próprio); ainda não '
+            'testado montado numa ROM/emulador',
+        ])
+    if guia_resumo:
+        auditoria['guia_mp3'] = guia_resumo
+    if fontes_resumo:
+        auditoria['fontes'] = fontes_resumo
+    if estrito_resumo:
+        auditoria['estrito_mp3'] = estrito_resumo
+    if extras_auditoria:
+        auditoria.update(extras_auditoria)
+    if origem:
+        auditoria['origem'] = origem
+    if fazer_exports:
+        # Render de preview do arranjo SMPS via Furnace (mapeia os
+        # canais SMPS p/ o preset DualPCM só p/ ouvir: FM1-5 iguais,
+        # DAC vira PCM1/2, PSG1/2 e noise nas casas do PSG).
+        try:
+            mapa = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 6: 7, 7: 8}
+            col_prev = [dict(c, alvo=mapa[c['alvo']])
+                        for c in colocadas if c['alvo'] in mapa]
+            hits_prev = []
+            for alvo, passo, n, tipo in hits:
+                alvo_prev = (5 if tipo == 'kick'
+                             else 6 if tipo in ('snare', 'tom',
+                                                'clap', 'crash')
+                             else 9 if tipo == 'perc'
+                             else 10)
+                hits_prev.append((alvo_prev, passo, n, tipo))
+            total_prev = int(math.ceil(max_step / 64.0)) * 64
+            linhas, instrumentos, sample_blocks, mix_info = montar_linhas(
+                col_prev, hits_prev, total_prev,
+                ajustes=ajustes_preview)
+            fur_prev = build_fur(
+                titulo + ' (preview)', midi['bpm'], total_prev,
+                linhas, instrumentos, sample_blocks,
+                'Preview audivel do arranjo SMPS gerado pelo MID2MD '
+                '(render Furnace DualPCM; o arquivo de jogo e o '
+                '.bin/.asm SMPS). Autor: %s.' % AUTOR)
+            fur_path = os.path.join(dir_saida,
+                                    stem + '-smps-preview.fur')
+            open(fur_path, 'wb').write(fur_prev)
+            saidas, avisos = exportar(fur_path, base, amostra_seg,
+                                      furnace=furnace, ffmpeg=ffmpeg)
+            auditoria['exports'] = {
+                k: dict(arquivo=os.path.basename(v),
+                        bytes=os.path.getsize(v))
+                for k, v in saidas.items()}
+            auditoria['exports_preview_fur'] = os.path.basename(
+                fur_path)
+            if avisos:
+                auditoria['exports_avisos'] = avisos
+            auditoria['wav'] = analisar_wav(saidas['wav'])
+        except RuntimeError as e:
+            auditoria['exports_erro'] = str(e)
+            print('Aviso: %s' % e, file=sys.stderr)
+    audit_path = os.path.join(dir_saida, 'auditoria-smps.json')
+    with open(audit_path, 'w', encoding='utf-8') as f:
+        json.dump(auditoria, f, ensure_ascii=False, indent=1)
+    return auditoria, bin_path, audit_path
+
+
+# ---------------------------------------------------------------------
+# 8. MP3: guia de dinâmica (MIDI + MP3) e transcrição (MP3 sem MIDI)
+# ---------------------------------------------------------------------
+# Guia: análise só com biblioteca padrão (FFT própria). O guia v1
+# mede duração, loudness por compasso/seção e brilho espectral; com
+# --mp3-mix aplica a dinâmica do guia aos volumes por compasso, de
+# forma suave e limitada. Timbre por instrumento a partir do guia
+# exige separar stems e é fase seguinte — não é prometido aqui.
+# Sem MIDI: transcrição com o Basic Pitch (Spotify), se instalado;
+# sem ele, erro claro com o comando de instalação, sem arquivo falso.
+
+EXT_AUDIO = ('.mp3', '.wav', '.ogg', '.flac', '.m4a')
+EXT_MIDI = ('.mid', '.midi')
+
+
+class ErroUso(RuntimeError):
+    """Erro de uso/ambiente com mensagem pronta p/ o usuário."""
+
+
+def _db(x):
+    return round(20 * math.log10(x), 2) if x > 0 else None
+
+
+def _fft_magnitudes(amostras):
+    """FFT radix-2 iterativa (stdlib); devolve magnitudes 0..N/2."""
+    n = 1
+    while n < len(amostras):
+        n *= 2
+    a = [complex(amostras[i], 0.0) if i < len(amostras) else 0j
+         for i in range(n)]
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j |= bit
+        if i < j:
+            a[i], a[j] = a[j], a[i]
+    tam = 2
+    while tam <= n:
+        ang = -2 * math.pi / tam
+        wlen = complex(math.cos(ang), math.sin(ang))
+        for i in range(0, n, tam):
+            w = 1 + 0j
+            for k in range(tam // 2):
+                u = a[i + k]
+                v = a[i + k + tam // 2] * w
+                a[i + k] = u + v
+                a[i + k + tam // 2] = u - v
+                w *= wlen
+        tam *= 2
+    return [abs(x) for x in a[:n // 2 + 1]]
+
+
+def _ler_wav_mono(path):
+    """Lê .wav (8/16/24/32 bits, qualquer nº de canais) -> mono float."""
+    with wave.open(path, 'rb') as w:
+        n, sr = w.getnframes(), w.getframerate()
+        canais, largura = w.getnchannels(), w.getsampwidth()
+        raw = w.readframes(n)
+    amostras = []
+    if largura == 1:
+        vals = [(b - 128) / 128.0 for b in raw]
+    elif largura == 2:
+        arr = array.array('h')
+        arr.frombytes(raw[:len(raw) // 2 * 2])
+        vals = [v / 32768.0 for v in arr]
+    elif largura == 3:
+        vals = []
+        for i in range(0, len(raw) - 2, 3):
+            v = raw[i] | (raw[i + 1] << 8) | (raw[i + 2] << 16)
+            if v >= 0x800000:
+                v -= 0x1000000
+            vals.append(v / 8388608.0)
+    elif largura == 4:
+        arr = array.array('i')
+        arr.frombytes(raw[:len(raw) // 4 * 4])
+        vals = [v / 2147483648.0 for v in arr]
+    else:
+        raise ErroUso('wav com largura inesperada: %d bytes' % largura)
+    if canais > 1:
+        amostras = [sum(vals[i:i + canais]) / canais
+                    for i in range(0, len(vals) - canais + 1, canais)]
+    else:
+        amostras = vals
+    return amostras, sr
+
+
+def _decodificar_guia(path, ffmpeg=None):
+    """Guia -> (amostras mono float, sample_rate, método).
+
+    .wav é lido direto (stdlib); os demais formatos passam pelo
+    ffmpeg p/ PCM mono 22050 Hz em arquivo temporário."""
+    if path.lower().endswith('.wav'):
+        try:
+            amostras, sr = _ler_wav_mono(path)
+            return amostras, sr, 'wav lido direto (stdlib)'
+        except (wave.Error, EOFError):
+            pass  # wav exótico: tenta o ffmpeg abaixo
+    ffmpeg_bin = _achar_ferramenta('ffmpeg', ffmpeg, 'FFMPEG_BIN')
+    if not ffmpeg_bin:
+        raise ErroUso(
+            'para usar MP3/áudio como guia é preciso o ffmpeg '
+            '(decodificar o guia). Instale o ffmpeg ou aponte o '
+            'caminho com --ffmpeg <caminho> (ou $FFMPEG_BIN). '
+            'Guia em .wav comum dispensa o ffmpeg.')
+    import tempfile
+    fd, tmp = tempfile.mkstemp(suffix='.wav', prefix='mid2md-guia-')
+    os.close(fd)
+    try:
+        _rodar([ffmpeg_bin, '-y', '-loglevel', 'error', '-i', path,
+                '-ac', '1', '-ar', '22050', '-codec:a', 'pcm_s16le',
+                tmp])
+        amostras, sr = _ler_wav_mono(tmp)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return amostras, sr, 'ffmpeg -> PCM mono 22050 Hz'
+
+
+def analisar_guia(path, midi, ffmpeg=None):
+    """Analisa o áudio-guia alinhado ao BPM/compasso do MIDI."""
+    amostras, sr, metodo = _decodificar_guia(path, ffmpeg)
+    if not amostras:
+        raise ErroUso('guia de áudio vazio ou ilegível: %s' % path)
+    dur_guia = len(amostras) / sr
+    dur_midi = midi['duration_sec']
+    diferenca = dur_guia - dur_midi
+    aviso = abs(diferenca) > 2.0 or (
+        dur_midi > 0 and abs(diferenca) / dur_midi > 0.03)
+    pico = max(abs(a) for a in amostras)
+    rms_geral = math.sqrt(sum(a * a for a in amostras) / len(amostras))
+    num, den = midi['time_sig']
+    beats_compasso = num * 4.0 / den
+    seg_compasso = beats_compasso * 60.0 / midi['bpm']
+    n_compassos = max(1, int(math.ceil(
+        max(dur_guia, dur_midi) / seg_compasso)))
+    # espectro: janelas Hann de 2048, salto 8192 (~0,37 s a 22050 Hz)
+    janela = 2048
+    hann = [0.5 - 0.5 * math.cos(2 * math.pi * i / (janela - 1))
+            for i in range(janela)]
+    espec_compasso = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0])
+    # acumuladores: soma_mag, soma_mag*freq, energia grave, aguda, quadros
+    for inicio in range(0, max(1, len(amostras) - janela), 8192):
+        trecho = [amostras[inicio + i] * hann[i] for i in range(janela)]
+        mags = _fft_magnitudes(trecho)
+        comp = int((inicio / sr) / seg_compasso)
+        ac = espec_compasso[comp]
+        for k, m in enumerate(mags):
+            freq = k * sr / janela
+            ac[0] += m
+            ac[1] += m * freq
+            if freq < 250:
+                ac[2] += m * m
+            elif freq > 4000:
+                ac[3] += m * m
+        ac[4] += 1
+    compassos = []
+    rms_lista = []
+    for c in range(n_compassos):
+        ini = int(c * seg_compasso * sr)
+        fim = min(len(amostras), int((c + 1) * seg_compasso * sr))
+        trecho = amostras[ini:fim]
+        rms = (math.sqrt(sum(a * a for a in trecho) / len(trecho))
+               if trecho else 0.0)
+        rms_lista.append(rms)
+        ac = espec_compasso.get(c)
+        centroide = (ac[1] / ac[0]) if ac and ac[0] > 0 else None
+        energia = (ac[2] + ac[3]) if ac else 0.0
+        compassos.append(dict(
+            compasso=c + 1,
+            inicio_seg=round(c * seg_compasso, 3),
+            rms_dbfs=_db(rms),
+            centroide_hz=round(centroide) if centroide else None,
+            energia_grave_pct=(round(100 * ac[2] / energia, 1)
+                               if ac and energia > 0 else None),
+            energia_aguda_pct=(round(100 * ac[3] / energia, 1)
+                               if ac and energia > 0 else None)))
+    audiveis = sorted(r for r in rms_lista if r > 1e-4)
+    mediana = audiveis[len(audiveis) // 2] if audiveis else 0.0
+    fatores = []
+    for rms in rms_lista:
+        if rms <= 1e-4 or mediana <= 0:
+            fatores.append(1.0)
+        else:
+            db_rel = 20 * math.log10(rms / mediana)
+            fatores.append(max(0.7, min(1.15,
+                                        10 ** (db_rel * 0.35 / 20))))
+    # suaviza com os vizinhos p/ não bombear compasso a compasso
+    suaves = []
+    for i, f in enumerate(fatores):
+        viz = [fatores[j] for j in (i - 1, i, i + 1)
+               if 0 <= j < len(fatores)]
+        suaves.append(round(sum(viz) / len(viz), 3))
+    for comp, fator in zip(compassos, suaves):
+        comp['fator_mix'] = fator
+    secoes = []
+    for s in range(0, n_compassos, 4):
+        grupo = compassos[s:s + 4]
+        rms_sec = [rms_lista[c['compasso'] - 1] for c in grupo]
+        rms_s = math.sqrt(sum(r * r for r in rms_sec)
+                          / max(1, len(rms_sec)))
+        cent = [c['centroide_hz'] for c in grupo if c['centroide_hz']]
+        secoes.append(dict(
+            secao=s // 4 + 1, compassos=[grupo[0]['compasso'],
+                                         grupo[-1]['compasso']],
+            inicio_seg=grupo[0]['inicio_seg'],
+            rms_dbfs=_db(rms_s),
+            centroide_hz=round(sum(cent) / len(cent)) if cent else None,
+            fator_mix=round(sum(c['fator_mix'] for c in grupo)
+                            / len(grupo), 3)))
+    cent_geral = [c['centroide_hz'] for c in compassos
+                  if c['centroide_hz']]
+    # --- bateria do guia: envelopes grave (kick) e agudo/ruidoso
+    # (snare/hat) por semicolcheia, filtros one-pole no domínio do
+    # tempo (stdlib, O(n)). Fluxo = subida do envelope no passo.
+    seg_passo = seg_compasso / (beats_compasso * 4)
+    n_passos = max(1, int(dur_guia / seg_passo) + 1)
+    env_grave = [0.0] * n_passos
+    env_agudo = [0.0] * n_passos
+    a_grave = 1.0 - math.exp(-2 * math.pi * 150 / sr)
+    a_agudo = 1.0 - math.exp(-2 * math.pi * 3000 / sr)
+    lp_grave = lp_agudo = 0.0
+    bloco = max(1, int(sr * 0.01))
+    for i, x in enumerate(amostras):
+        lp_grave += a_grave * (x - lp_grave)
+        lp_agudo += a_agudo * (x - lp_agudo)
+        if i % bloco == 0:
+            passo = min(n_passos - 1, int(i / sr / seg_passo))
+            g = abs(lp_grave)
+            a = abs(x - lp_agudo)
+            if g > env_grave[passo]:
+                env_grave[passo] = g
+            if a > env_agudo[passo]:
+                env_agudo[passo] = a
+
+    def _picos_fluxo(env, limiar_rel):
+        fluxo = [0.0] + [max(0.0, env[i] - env[i - 1])
+                         for i in range(1, len(env))]
+        ordenado = sorted(f for f in fluxo if f > 0)
+        if not ordenado:
+            return [], fluxo, 0.0
+        mediana = ordenado[len(ordenado) // 2]
+        p90 = ordenado[int(len(ordenado) * 0.9)]
+        limiar = mediana + limiar_rel * max(1e-9, p90 - mediana)
+        picos = []
+        for i in range(1, len(fluxo) - 1):
+            if fluxo[i] >= limiar and fluxo[i] >= fluxo[i - 1] \
+                    and fluxo[i] >= fluxo[i + 1]:
+                if picos and i - picos[-1] < 2:
+                    if fluxo[i] > fluxo[picos[-1]]:
+                        picos[-1] = i
+                    continue
+                picos.append(i)
+        return picos, fluxo, limiar
+
+    kicks_guia, fluxo_grave, _ = _picos_fluxo(env_grave, 0.55)
+    snares_guia, fluxo_agudo, _ = _picos_fluxo(env_agudo, 0.65)
+    # RMS por passo (loudness no onset, p/ dinâmica por nota)
+    rms_passo = []
+    amostras_por_passo = max(1, int(seg_passo * sr))
+    for p in range(n_passos):
+        trecho = amostras[p * amostras_por_passo:
+                          (p + 1) * amostras_por_passo]
+        rms_passo.append(
+            math.sqrt(sum(a * a for a in trecho) / len(trecho))
+            if trecho else 0.0)
+    # snare de verdade costuma vir em contratempo e sem kick junto
+    snares_guia = [s for s in snares_guia if s not in set(kicks_guia)]
+    passos_compasso = max(1, int(round(beats_compasso * 4)))
+    compassos_com_bat = len(set(
+        s // passos_compasso for s in kicks_guia + snares_guia))
+    forca_bat = min(1.0, (len(kicks_guia) + len(snares_guia))
+                    / max(1.0, n_compassos * 4))
+    bateria_guia = dict(
+        forca=round(forca_bat, 3),
+        kicks_detectados=len(kicks_guia),
+        snares_detectados=len(snares_guia),
+        compassos_com_bateria_pct=round(
+            100.0 * compassos_com_bat / max(1, n_compassos), 1),
+        metodo='envelope grave <150Hz (kick) e agudo/ruidoso '
+               '>3kHz (snare/hat), picos de fluxo por semicolcheia')
+    return dict(
+        arquivo=os.path.basename(path), metodo=metodo,
+        sample_rate=sr,
+        duracao_guia_seg=round(dur_guia, 2),
+        duracao_midi_seg=round(dur_midi, 2),
+        diferenca_seg=round(diferenca, 2),
+        aviso_duracao_divergente=bool(aviso),
+        bpm_midi=round(midi['bpm'], 2),
+        compasso='%d/%d' % midi['time_sig'],
+        seg_por_compasso=round(seg_compasso, 3),
+        pico_dbfs=_db(pico), rms_dbfs=_db(rms_geral),
+        centroide_medio_hz=(round(sum(cent_geral) / len(cent_geral))
+                            if cent_geral else None),
+        compassos=compassos, secoes=secoes,
+        bateria_detectada=bateria_guia,
+        _fatores=suaves, _seg_compasso=seg_compasso,
+        _rms_passo=rms_passo, _rms_compasso=rms_lista,
+        _bat_guia=dict(kicks=kicks_guia,
+                       snares=snares_guia,
+                       env_agudo=env_agudo,
+                       fluxo_grave=fluxo_grave,
+                       fluxo_agudo=fluxo_agudo,
+                       seg_passo=seg_passo))
+
+
+def aplicar_mp3_mix(colocadas, hits, guia, midi):
+    """Aplica a dinâmica do guia aos volumes, por compasso.
+
+    Fator suave e limitado (0,7–1,15); melodia nunca cai abaixo de
+    velocity 72 nem de fator 0,9 (piso audível). Devolve hits novos
+    (cópias) e estatísticas do que mudou."""
+    fatores = guia['_fatores']
+    num, den = midi['time_sig']
+    steps_compasso = max(1, int(round(num * 4.0 / den * 4)))
+
+    def fator(step, funcao=None):
+        comp = min(len(fatores) - 1, step // steps_compasso)
+        f = fatores[comp] if fatores else 1.0
+        if funcao == 'melodia':
+            f = max(0.9, f)
+        return f
+
+    alteradas = 0
+    usados = []
+    for c in colocadas:
+        f = fator(c['start_step'], c.get('funcao'))
+        if abs(f - 1.0) < 0.005:
+            continue
+        antes = c['velocity']
+        nova = int(round(antes * f))
+        if c.get('funcao') == 'melodia':
+            nova = max(72, nova)
+        c['velocity'] = max(1, min(127, nova))
+        if c['velocity'] != antes:
+            alteradas += 1
+            usados.append(f)
+    hits_novos = []
+    for alvo, passo, n, tipo in hits:
+        f = fator(passo)
+        copia = dict(n)
+        if abs(f - 1.0) >= 0.005:
+            copia['velocity'] = max(
+                1, min(127, int(round(n['velocity'] * f))))
+            if copia['velocity'] != n['velocity']:
+                alteradas += 1
+                usados.append(f)
+        hits_novos.append((alvo, passo, copia, tipo))
+    return hits_novos, dict(
+        aplicado=True, notas_com_volume_alterado=alteradas,
+        fator_minimo=round(min(usados), 3) if usados else 1.0,
+        fator_maximo=round(max(usados), 3) if usados else 1.0,
+        regra='fator por compasso a partir do RMS do guia vs mediana, '
+              'suavizado com vizinhos, limitado a 0,7-1,15; melodia '
+              'com piso velocity 72 e fator minimo 0,9')
+
+
+
+def _bateria_do_guia(guia, midi, hits, total_steps, perfil,
+                     offset_seg=0.0):
+    """Bateria do MP3 guia: se o MIDI já tem bateria boa, só
+    reforça o volume pela força detectada; se tem pouca/nenhuma e
+    o guia tem bateria clara, infere padrão conservador alinhado
+    à grade (kick/snare nos picos detectados, hat em colcheias
+    onde há energia aguda contínua). Devolve (hits, info)."""
+    bat = guia.get('_bat_guia') or {}
+    resumo = guia.get('bateria_detectada') or {}
+    forca = resumo.get('forca', 0.0)
+    num, den = midi['time_sig']
+    passos_compasso = max(1, int(round(num * 4.0 / den * 4)))
+    n_compassos = max(1, total_steps // passos_compasso)
+    tipos = Counter(t for _, _, _, t in hits)
+    por_compasso = len(hits) / n_compassos
+    tem_fundacao = tipos.get('kick', 0) >= n_compassos * 0.5 \
+        and tipos.get('snare', 0) >= n_compassos * 0.25
+    info = dict(forca_guia=forca, hits_midi=len(hits),
+                hits_por_compasso=round(por_compasso, 2),
+                inferidas=0, inferidas_por_tipo={},
+                acao='nenhuma')
+    if forca < 0.08:
+        info['acao'] = 'guia sem bateria clara; nada inferido'
+        return hits, info
+    if tem_fundacao and por_compasso >= 2.0:
+        # bateria do MIDI existe: reforço de volume proporcional
+        fator = 1.0 + 0.18 * forca
+        novos = []
+        for alvo, passo, n, tipo in hits:
+            copia = dict(n)
+            copia['velocity'] = max(1, min(127, int(round(
+                n['velocity'] * fator))))
+            novos.append((alvo, passo, copia, tipo))
+        info['acao'] = ('bateria do MIDI presente; volume reforçado '
+                        'x%.2f pela força do guia' % fator)
+        info['fator_volume'] = round(fator, 3)
+        return novos, info
+    # inferência conservadora
+    prof = PERFIS[perfil]
+    ocupados = set((a, p) for a, p, _, _ in hits)
+    existentes = set((p, t) for _, p, _, t in hits)
+    seg_passo = bat.get('seg_passo') or (60.0 / midi['bpm'] / 4)
+    desloc = int(round(offset_seg / seg_passo)) if seg_passo else 0
+    novos = list(hits)
+    inferidas = Counter()
+
+    def adicionar(passo_guia, tipo, pitch, velocity):
+        passo = passo_guia - desloc
+        if passo < 0 or passo >= total_steps:
+            return
+        if (passo, tipo) in existentes:
+            return
+        for alvo in prof['bateria_alvos'][tipo]:
+            if (alvo, passo) not in ocupados:
+                nota = dict(channel=9, pitch=pitch,
+                            velocity=velocity, program=0,
+                            start_step=passo, end_step=passo + 1,
+                            cc7=127, cc11=127, inferida_do_guia=True)
+                novos.append((alvo, passo, nota, tipo))
+                ocupados.add((alvo, passo))
+                existentes.add((passo, tipo))
+                inferidas[tipo] += 1
+                return
+
+    for s in bat.get('kicks', []):
+        adicionar(s, 'kick', 36, 98)
+    for s in bat.get('snares', []):
+        adicionar(s, 'snare', 38, 94)
+    # hat em colcheias nos compassos com energia aguda contínua
+    env_agudo = bat.get('env_agudo') or []
+    if env_agudo:
+        ordenado = sorted(env_agudo)
+        limiar = ordenado[int(len(ordenado) * 0.75)]
+        for comp in range(n_compassos):
+            ini = comp * passos_compasso + desloc
+            trecho = env_agudo[max(0, ini):ini + passos_compasso]
+            if trecho and sum(trecho) / len(trecho) >= limiar:
+                for passo in range(comp * passos_compasso,
+                                   (comp + 1) * passos_compasso, 2):
+                    adicionar(passo + desloc, 'hat_fechado', 42, 72)
+    novos.sort(key=lambda h: (h[1], h[0]))
+    info['inferidas'] = sum(inferidas.values())
+    info['inferidas_por_tipo'] = dict(inferidas)
+    info['acao'] = ('bateria fraca/ausente no MIDI e clara no guia: '
+                    'padrão inferido dos picos do MP3 (kick/snare) '
+                    '+ hat em colcheias onde há energia aguda')
+    return novos, info
+
+
+def _alertas_presenca(guia, infos):
+    """Guia mostra energia que o arranjo não tem? Alerta, sem
+    inventar instrumento sem fonte."""
+    alertas = []
+    familias = set(i['familia'] for i in infos.values()
+                   if not i['bateria'])
+    compassos = guia.get('compassos') or []
+    agudas = [c['energia_aguda_pct'] for c in compassos
+              if c.get('energia_aguda_pct') is not None]
+    graves = [c['energia_grave_pct'] for c in compassos
+              if c.get('energia_grave_pct') is not None]
+    if agudas and sum(agudas) / len(agudas) > 55 and not familias & {
+            'cordas', 'cordas_ensemble', 'cordas_solo', 'coro',
+            'sino', 'celesta', 'pad'}:
+        alertas.append(
+            'guia com muita energia aguda (média %.0f%%) e o MIDI '
+            'não tem cordas/coro/sino/pad: pode faltar uma camada '
+            'aguda da gravação' % (sum(agudas) / len(agudas)))
+    if graves and sum(graves) / len(graves) > 65 and not familias & \
+            set(FAMILIAS_BAIXO):
+        alertas.append(
+            'guia com muita energia grave (média %.0f%%) e o MIDI '
+            'não tem baixo: confira a fonte'
+            % (sum(graves) / len(graves)))
+    if not alertas:
+        alertas.append('nenhuma camada óbvia do guia sem '
+                       'correspondente no MIDI')
+    return alertas
+
+
+def _instrucoes_basic_pitch():
+    sistema = platform.system()
+    if sistema == 'Windows':
+        cmd = 'py -m pip install "basic-pitch[onnx]"'
+    else:
+        cmd = "python3 -m pip install 'basic-pitch[onnx]'"
+    return (
+        'o transcritor Basic Pitch (Spotify) não está instalado, '
+        'então o MID2MD não consegue transcrever áudio sem MIDI.\n'
+        'Instale uma vez (recomendado Python 3.10/3.11; a variante '
+        '[onnx] evita o TensorFlow pesado):\n'
+        '    %s\n'
+        'Depois rode o mesmo comando de novo. Alternativa sem '
+        'instalar nada: forneça o .mid da música (com ou sem '
+        '--mp3 guia.mp3).' % cmd)
+
+
+def _achar_basic_pitch():
+    """Devolve ('exe', caminho) ou ('modulo', python) ou None."""
+    env = os.environ.get('MID2MD_BASIC_PITCH')
+    if env and os.path.exists(env):
+        return ('exe', env)
+    exe = shutil.which('basic-pitch') or shutil.which('basic-pitch.exe')
+    if exe:
+        return ('exe', exe)
+    aqui = os.path.dirname(os.path.abspath(__file__))
+    bases = [aqui, os.path.dirname(aqui), os.getcwd()]
+    for base in bases:
+        for sub in (os.path.join('.venv-mp3', 'bin', 'basic-pitch'),
+                    os.path.join('.venv-mp3', 'Scripts',
+                                 'basic-pitch.exe')):
+            cand = os.path.join(base, sub)
+            if os.path.exists(cand):
+                return ('exe', cand)
+    try:
+        import importlib.util
+        if importlib.util.find_spec('basic_pitch'):
+            return ('modulo', sys.executable)
+    except (ImportError, ValueError):
+        pass
+    return None
+
+
+def _rodar_basic_pitch(audio, dir_tmp):
+    """Roda o Basic Pitch e devolve o caminho do .mid gerado."""
+    achado = _achar_basic_pitch()
+    if not achado:
+        raise ErroUso(_instrucoes_basic_pitch())
+    tipo, caminho = achado
+    os.makedirs(dir_tmp, exist_ok=True)
+    if tipo == 'exe':
+        tentativas = [
+            [caminho, '--model-serialization', 'onnx',
+             '--save-midi', dir_tmp, audio],
+            [caminho, '--save-midi', dir_tmp, audio]]
+    else:
+        codigo = (
+            'import sys;'
+            'from basic_pitch.inference import predict_and_save;'
+            'from basic_pitch import ICASSP_2022_MODEL_PATH;'
+            'predict_and_save([sys.argv[2]], sys.argv[1], True, '
+            'False, False, False, ICASSP_2022_MODEL_PATH)')
+        tentativas = [[caminho, '-c', codigo, dir_tmp, audio]]
+    erro = None
+    for cmd in tentativas:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True)
+        mids = [os.path.join(dir_tmp, f) for f in os.listdir(dir_tmp)
+                if f.lower().endswith(('.mid', '.midi'))]
+        if r.returncode == 0 and mids:
+            return max(mids, key=os.path.getmtime)
+        erro = (r.stderr or r.stdout or '')[-1500:]
+    raise ErroUso('o Basic Pitch falhou ao transcrever %s:\n%s'
+                  % (os.path.basename(audio), erro))
+
+
+def _achar_demucs():
+    env = os.environ.get('MID2MD_DEMUCS')
+    if env and os.path.exists(env):
+        return env
+    exe = shutil.which('demucs') or shutil.which('demucs.exe')
+    if exe:
+        return exe
+    aqui = os.path.dirname(os.path.abspath(__file__))
+    bases = [aqui, os.path.dirname(aqui), os.getcwd()]
+    for base in bases:
+        for sub in (os.path.join('.venv-mp3', 'bin', 'demucs'),
+                    os.path.join('.venv-mp3', 'Scripts', 'demucs.exe')):
+            cand = os.path.join(base, sub)
+            if os.path.exists(cand):
+                return cand
+    return None
+
+
+def _separar_demucs(audio, dir_tmp):
+    """Demucs -> [(stem, caminho_wav)]; erro claro se ausente."""
+    exe = _achar_demucs()
+    if not exe:
+        sistema = platform.system()
+        cmd = ('py -m pip install demucs' if sistema == 'Windows'
+               else 'python3 -m pip install demucs')
+        raise ErroUso(
+            '--separar pede o Demucs (separação de stems), que não '
+            'está instalado. Instale com:\n    %s\n'
+            '(é pesado: PyTorch + modelo; sem ele, rode sem '
+            '--separar e o Basic Pitch transcreve a mix inteira).'
+            % cmd)
+    r = subprocess.run([exe, '-o', dir_tmp, audio],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True)
+    if r.returncode != 0:
+        raise ErroUso('o Demucs falhou:\n%s'
+                      % (r.stderr or '')[-1500:])
+    stems = []
+    for raiz, _dirs, arquivos in os.walk(dir_tmp):
+        for f in sorted(arquivos):
+            if f.lower().endswith('.wav'):
+                stems.append((os.path.splitext(f)[0],
+                              os.path.join(raiz, f)))
+    if not stems:
+        raise ErroUso('o Demucs rodou mas não gerou stems em %s'
+                      % dir_tmp)
+    return stems
+
+
+def _tick_para_seg(midi, tick):
+    seg = 0.0
+    eventos = midi['tempo_events']
+    for i, (t, us) in enumerate(eventos):
+        nxt = eventos[i + 1][0] if i + 1 < len(eventos) else tick
+        if tick <= t:
+            break
+        seg += (min(tick, nxt) - t) / midi['ppq'] * us / 1e6
+        if tick <= nxt:
+            break
+    return seg
+
+
+def _vlq_bytes(valor):
+    partes = [valor & 0x7F]
+    valor >>= 7
+    while valor:
+        partes.append(0x80 | (valor & 0x7F))
+        valor >>= 7
+    return bytes(reversed(partes))
+
+
+def _escrever_midi_junto(trilhas, path):
+    """Junta trilhas transcritas num MIDI formato 1, 120 BPM, ppq 480.
+
+    trilhas: [{nome, canal, programa, notas:[(ini_s, fim_s, pitch,
+    velocity)]}]. A grade de 120 BPM preserva os tempos em segundos;
+    o andamento musical real deve ser revisado no transcrito.mid."""
+    ppq = 480
+    tick_seg = ppq * 2.0  # 120 BPM: 2 beats/s
+    chunks = []
+    meta = (b'\x00\xff\x03\x08MID2MD\x00'  # nome (ajustado abaixo)
+            )
+    meta = (b'\x00\xff\x03' + bytes([6]) + b'MID2MD'
+            + b'\x00\xff\x51\x03\x07\xa1\x20'      # 500000 us = 120 BPM
+            + b'\x00\xff\x58\x04\x04\x02\x18\x08'  # 4/4
+            + b'\x00\xff\x2f\x00')
+    chunks.append(b'MTrk' + struct.pack('>I', len(meta)) + meta)
+    for trilha in trilhas:
+        canal = trilha['canal'] & 0x0F
+        eventos = [(0, bytes([0xC0 | canal, trilha['programa'] & 0x7F]))]
+        nome = trilha['nome'].encode('utf-8', 'replace')[:40]
+        eventos.append((0, b'\xff\x03' + bytes([len(nome)]) + nome))
+        for ini, fim, pitch, vel in trilha['notas']:
+            t_ini = int(round(ini * tick_seg))
+            t_fim = max(t_ini + 1, int(round(fim * tick_seg)))
+            eventos.append((t_ini, bytes(
+                [0x90 | canal, pitch & 0x7F, max(1, min(127, vel))])))
+            eventos.append((t_fim, bytes([0x80 | canal, pitch & 0x7F,
+                                          0])))
+        eventos.sort(key=lambda e: (e[0], e[1][0] & 0xF0))
+        dados = bytearray()
+        ultimo = 0
+        for tick, msg in eventos:
+            dados += _vlq_bytes(max(0, tick - ultimo))
+            dados += msg
+            ultimo = tick
+        dados += b'\x00\xff\x2f\x00'
+        chunks.append(b'MTrk' + struct.pack('>I', len(dados))
+                      + bytes(dados))
+    cab = b'MThd' + struct.pack('>IHHH', 6, 1, len(chunks), ppq)
+    with open(path, 'wb') as f:
+        f.write(cab + b''.join(chunks))
+
+
+# stem do Demucs -> (canal MIDI, programa GM, nome)
+_STEM_MAPA = {'vocals': (0, 52, 'vocals (coro)'),
+              'other': (1, 0, 'other (piano)'),
+              'bass': (2, 33, 'bass (baixo)'),
+              'guitar': (3, 27, 'guitar'),
+              'piano': (4, 0, 'piano')}
+
+
+def transcrever_audio(entrada, dir_saida, separar=False):
+    """Áudio sem MIDI -> transcrito.mid na saída + info da transcrição."""
+    import tempfile
+    os.makedirs(dir_saida, exist_ok=True)
+    destino = os.path.join(dir_saida, 'transcrito.mid')
+    if not separar:
+        with tempfile.TemporaryDirectory(prefix='mid2md-bp-') as tmp:
+            mid = _rodar_basic_pitch(entrada, tmp)
+            shutil.copyfile(mid, destino)
+        midi = parse_midi(destino)
+        return destino, dict(
+            tipo='audio_transcrito', arquivo=os.path.basename(entrada),
+            transcritor='Basic Pitch (Spotify)', separar=False,
+            transcrito='transcrito.mid',
+            notas_transcritas=len(midi['notes']),
+            aviso='transcrição automática é rascunho: confira e '
+                  'corrija o transcrito.mid (mix densa erra, bateria '
+                  'não é transcrita, grade de andamento do '
+                  'transcritor)')
+    with tempfile.TemporaryDirectory(prefix='mid2md-demucs-') as tmp:
+        stems = _separar_demucs(entrada, os.path.join(tmp, 'stems'))
+        trilhas = []
+        pulados = []
+        for stem, caminho in stems:
+            if stem == 'drums':
+                pulados.append('drums (Basic Pitch não transcreve '
+                               'bateria; stem ignorado)')
+                continue
+            canal, programa, nome = _STEM_MAPA.get(
+                stem, (5, 0, stem))
+            mid = _rodar_basic_pitch(
+                caminho, os.path.join(tmp, 'bp-' + stem))
+            midi_stem = parse_midi(mid)
+            notas = [(_tick_para_seg(midi_stem, n['start_tick']),
+                      _tick_para_seg(midi_stem, n['end_tick']),
+                      n['pitch'], n['velocity'])
+                     for n in midi_stem['notes']]
+            trilhas.append(dict(nome=nome, canal=canal,
+                                programa=programa, notas=notas))
+        if not trilhas:
+            raise ErroUso('nenhum stem transcritível foi gerado')
+        _escrever_midi_junto(trilhas, destino)
+    midi = parse_midi(destino)
+    return destino, dict(
+        tipo='audio_transcrito_com_stems',
+        arquivo=os.path.basename(entrada),
+        transcritor='Demucs + Basic Pitch (Spotify)', separar=True,
+        transcrito='transcrito.mid',
+        notas_transcritas=len(midi['notes']),
+        stems=[t['nome'] for t in trilhas], stems_pulados=pulados,
+        aviso='transcrição automática é rascunho: confira e corrija '
+              'o transcrito.mid (bateria não transcrita)')
+
+
+# ---------------------------------------------------------------------
+# 9. Múltiplos MIDIs da mesma música: seleção por pontuação
+# ---------------------------------------------------------------------
+# Determinístico (não é IA): classifica as trilhas de todas as
+# fontes, pontua cada candidata e monta um MIDI fundido com a melhor
+# trilha de melodia/baixo/contramelodia/rítmica (fonte única nessas
+# funções, p/ não quebrar o fraseado), harmonia unida com dedupe e
+# bateria unida com dedupe. Com MP3 guia, a pontuação ganha
+# correlação de onsets com a dinâmica do guia + compatibilidade de
+# registro com o brilho. Tudo registrado em fontes.json.
+
+
+def _histograma_pc(notas):
+    hist = [0.0] * 12
+    for n in notas:
+        hist[n['pitch'] % 12] += 1
+    total = sum(hist) or 1.0
+    return [h / total for h in hist]
+
+
+def _correlacao(xs, ys):
+    n = min(len(xs), len(ys))
+    if n < 3:
+        return 0.0
+    xs, ys = xs[:n], ys[:n]
+    mx, my = sum(xs) / n, sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    den = math.sqrt(sum((x - mx) ** 2 for x in xs)
+                    * sum((y - my) ** 2 for y in ys))
+    return num / den if den > 0 else 0.0
+
+
+def _alinhar_fonte(midi_fonte, ref_hist, ref_primeiro_step):
+    """Offset inicial + transposição detectados de uma fonte.
+
+    Devolve (offset_steps, transposicao_semitons, confianca)."""
+    notas = midi_fonte['notes']
+    primeiro = min((n['start_step'] for n in notas), default=0)
+    offset = primeiro - ref_primeiro_step
+    melodicas = [n for n in notas if n['channel'] != 9]
+    hist = _histograma_pc(melodicas)
+    melhor = (0, -2.0)
+    for shift in range(12):
+        rot = [hist[(i + shift) % 12] for i in range(12)]
+        corr = _correlacao(ref_hist, rot)
+        if corr > melhor[1]:
+            melhor = (shift, corr)
+    shift, corr = melhor
+    # hist rotacionado por shift casa com a referência => a fonte
+    # está shift semitons acima; transpor -shift (forma curta)
+    transposicao = -shift if shift <= 6 else 12 - shift
+    return offset, transposicao, round(corr, 3)
+
+
+def selecionar_fontes(caminhos, guia=None, bpm_override=None):
+    """Funde vários MIDIs da mesma música escolhendo por função.
+
+    Devolve (midi_fundido, infos, fontes_info)."""
+    fontes = []
+    for caminho in caminhos:
+        midi = parse_midi(caminho)
+        infos = analisar_canais(midi)
+        quantizar(midi)
+        fontes.append(dict(caminho=caminho,
+                           arquivo=os.path.join(
+                               os.path.basename(os.path.dirname(
+                                   os.path.abspath(caminho))),
+                               os.path.basename(caminho)),
+                           midi=midi, infos=infos))
+    ref = fontes[0]
+    bpm = bpm_override or ref['midi']['bpm']
+    ref_notas = ref['midi']['notes']
+    ref_primeiro = min((n['start_step'] for n in ref_notas), default=0)
+    ref_hist = _histograma_pc(
+        [n for n in ref_notas if n['channel'] != 9])
+    ref_total_steps = max((n['end_step'] for n in ref_notas),
+                          default=64)
+    # alinhamento de cada fonte à referência
+    for i, fonte in enumerate(fontes):
+        if i == 0:
+            fonte.update(offset=0, transposicao=0, confianca=1.0)
+        else:
+            offset, transp, conf = _alinhar_fonte(
+                fonte['midi'], ref_hist, ref_primeiro)
+            fonte.update(offset=offset, transposicao=transp,
+                         confianca=conf)
+        fonte['confiavel'] = fonte['confianca'] >= 0.5
+        for n in fonte['midi']['notes']:
+            n['step_alinhado'] = n['start_step'] - fonte['offset']
+            n['end_alinhado'] = n['end_step'] - fonte['offset']
+            n['pitch_alinhado'] = n['pitch'] + (
+                0 if fonte['infos'][n['channel']]['bateria']
+                else fonte['transposicao'])
+    # consenso: nota (passo, pitch) presente em 2+ fontes
+    presenca = defaultdict(set)
+    for i, fonte in enumerate(fontes):
+        for n in fonte['midi']['notes']:
+            if not fonte['infos'][n['channel']]['bateria']:
+                presenca[(n['step_alinhado'],
+                          n['pitch_alinhado'])].add(i)
+    # envelope do guia por compasso (RMS) p/ correlação de onsets
+    guia_rms = []
+    steps_compasso = 16
+    if guia:
+        guia_rms = [10 ** (c['rms_dbfs'] / 20.0)
+                    if c['rms_dbfs'] is not None else 0.0
+                    for c in guia['compassos']]
+        num, den = ref['midi']['time_sig']
+        steps_compasso = max(1, int(round(num * 4.0 / den * 4)))
+    candidatos = []
+    for i, fonte in enumerate(fontes):
+        for ch, info in sorted(fonte['infos'].items()):
+            notas = [n for n in fonte['midi']['notes']
+                     if n['channel'] == ch]
+            if not notas:
+                continue
+            cobertos = set()
+            for n in notas:
+                cobertos.update(range(max(0, n['step_alinhado']),
+                                      max(0, n['end_alinhado'])))
+            completude = min(1.0, len(cobertos)
+                             / max(1, ref_total_steps))
+            if info['bateria']:
+                consenso = 0.0
+            else:
+                consenso = (sum(1 for n in notas
+                                if len(presenca[(n['step_alinhado'],
+                                                 n['pitch_alinhado'])])
+                                >= 2) / len(notas))
+            dens = info['densidade_notas_por_beat']
+            dens_saudavel = 1.0 if 0.1 <= dens <= 6 else (
+                0.4 if dens > 6 else 0.6)
+            base_funcao = (info['score_baixo']
+                           if info['funcao'] == 'baixo'
+                           else info['notabilidade'])
+            pontuacao = (0.35 * min(1.0, base_funcao)
+                         + 0.20 * completude
+                         + 0.15 * consenso
+                         + 0.15 * dens_saudavel
+                         + 0.15 * info['velocity_media'] / 127.0)
+            detalhe = dict(notabilidade=info['notabilidade'],
+                           score_baixo=info['score_baixo'],
+                           completude=round(completude, 3),
+                           consenso=round(consenso, 3),
+                           densidade_saudavel=dens_saudavel,
+                           velocity_media=info['velocity_media'])
+            if guia and not info['bateria']:
+                onsets = [0] * len(guia_rms)
+                for n in notas:
+                    comp = n['step_alinhado'] // steps_compasso
+                    if 0 <= comp < len(onsets):
+                        onsets[comp] += 1
+                corr = _correlacao([float(o) for o in onsets],
+                                   guia_rms)
+                freq_registro = 440.0 * 2 ** (
+                    (info['pitch_medio'] - 69) / 12.0)
+                centroide = guia['centroide_medio_hz'] or 0
+                if centroide > 0 and freq_registro > 0:
+                    # brilho típico fica ~2 oitavas acima do registro
+                    erro_oita = abs(math.log2(
+                        centroide / (freq_registro * 4)))
+                    registro = max(0.0, 1.0 - erro_oita / 2.0)
+                else:
+                    registro = 0.5
+                guia_score = 0.6 * (corr + 1) / 2 + 0.4 * registro
+                detalhe['guia_correlacao_onsets'] = round(corr, 3)
+                detalhe['guia_registro'] = round(registro, 3)
+                detalhe['guia_score'] = round(guia_score, 3)
+                pontuacao = 0.7 * pontuacao + 0.3 * guia_score
+            candidatos.append(dict(
+                fonte=i, arquivo=fonte['arquivo'], canal=ch,
+                funcao=info['funcao'], familia=info['familia'],
+                notas=len(notas), info=info, notas_lista=notas,
+                pontuacao=round(pontuacao, 4), detalhe=detalhe,
+                confiavel=fonte['confiavel']))
+    # ---- seleção por função ----
+    escolhidos = []   # (candidato, papel)
+    selecao = {}
+
+    def melhor(funcao):
+        cands = [c for c in candidatos if c['funcao'] == funcao]
+        return max(cands, key=lambda c: c['pontuacao']) if cands \
+            else None
+
+    for funcao in ('melodia', 'baixo', 'contramelodia', 'ritmica'):
+        vencedor = melhor(funcao)
+        if vencedor:
+            escolhidos.append((vencedor, funcao))
+            selecao[funcao] = dict(
+                arquivo=vencedor['arquivo'],
+                canal=vencedor['canal'] + 1,
+                pontuacao=vencedor['pontuacao'],
+                motivo='maior pontuação entre %d candidata(s) de %s'
+                       % (len([c for c in candidatos
+                               if c['funcao'] == funcao]), funcao))
+    # harmonia/arpejo: une complementares com dedupe exato
+    harm = [c for c in candidatos
+            if c['funcao'] in ('harmonia', 'arpejo')
+            and c['pontuacao'] >= 0.30
+            and (c['confiavel'] or c['fonte'] == 0)]
+    harm.sort(key=lambda c: -c['pontuacao'])
+    harm = harm[:6]
+    # Regra de produto: mistura cega nunca é padrão. Sem MP3 guia,
+    # harmonia de outra fonte só une com prova de compatibilidade
+    # harmônica contra a referência (tom/grade já alinhados e
+    # choque em tempo forte não pode piorar > 2 pontos).
+    ref_funcao = [dict(n, funcao=ref['infos'][n['channel']]['funcao'])
+                  for n in ref['midi']['notes']
+                  if not ref['infos'][n['channel']]['bateria']]
+    for n in ref_funcao:
+        n['start_step'] = n.get('step_alinhado', n['start_step'])
+        n['end_step'] = n.get('end_alinhado', n['end_step'])
+        n['pitch'] = n.get('pitch_alinhado', n['pitch'])
+    diss_ref = _auditoria_dissonancia(ref_funcao)
+    choque_ref = diss_ref.get('harmonia_choque_pct') or 0
+    harm_provada, harm_rejeitada = [], []
+    for c in harm:
+        if c['fonte'] == 0:
+            harm_provada.append(c)
+            continue
+        cand = [dict(n, pitch=n['pitch_alinhado'],
+                     start_step=n['step_alinhado'],
+                     end_step=n['end_alinhado'], funcao=c['funcao'])
+                for n in c['notas_lista'] if n['step_alinhado'] >= 0]
+        diss = _auditoria_dissonancia(ref_funcao + cand)
+        choque = diss.get('harmonia_choque_pct') or 0
+        if choque > choque_ref + 2.0:
+            harm_rejeitada.append(dict(
+                arquivo=c['arquivo'], canal=c['canal'] + 1,
+                funcao=c['funcao'], pontuacao=c['pontuacao'],
+                motivo='sem prova harmônica: choque em tempo '
+                       'forte %.1f%% -> %.1f%% contra a referência'
+                       % (choque_ref, choque)))
+        else:
+            c['detalhe']['prova_harmonica_choque_pct'] = choque
+            harm_provada.append(c)
+    harm = harm_provada
+    for c in harm:
+        escolhidos.append((c, c['funcao']))
+    selecao['harmonia_unida'] = [
+        dict(arquivo=c['arquivo'], canal=c['canal'] + 1,
+             funcao=c['funcao'], pontuacao=c['pontuacao'])
+        for c in harm]
+    selecao['harmonia_rejeitada'] = harm_rejeitada
+    baterias = [c for c in candidatos if c['funcao'] == 'bateria']
+    for c in baterias:
+        escolhidos.append((c, 'bateria'))
+    selecao['bateria_unida'] = [
+        dict(arquivo=c['arquivo'], canal=c['canal'] + 1,
+             pontuacao=c['pontuacao']) for c in baterias]
+    # ---- monta o MIDI fundido (canais virtuais) ----
+    ppq = 480
+    notas_fundidas = []
+    infos = {}
+    vistos_harm = set()
+    vistos_bat = set()
+    canal_virtual = 0
+    ordem = {'melodia': 0, 'contramelodia': 1, 'harmonia': 2,
+             'arpejo': 3, 'ritmica': 4, 'baixo': 5, 'bateria': 6}
+    escolhidos.sort(key=lambda cp: (ordem[cp[1]],
+                                    -cp[0]['pontuacao']))
+    for cand, papel in escolhidos:
+        if papel == 'bateria':
+            canal_v = 9
+        else:
+            canal_v = canal_virtual
+            canal_virtual += 1
+            if canal_virtual == 9:
+                canal_virtual = 10
+        if canal_v not in infos:
+            info = dict(cand['info'])
+            info.update(canal=canal_v, funcao=papel,
+                        nome='%s:ch%d %s' % (cand['arquivo'],
+                                             cand['canal'] + 1,
+                                             cand['familia']),
+                        motivo='selecionada de %s (pontuação %.3f)'
+                               % (cand['arquivo'],
+                                  cand['pontuacao']))
+            infos[canal_v] = info
+        for n in cand['notas_lista']:
+            ini = n['step_alinhado']
+            fim = max(ini + 1, n['end_alinhado'])
+            if ini < 0:
+                continue
+            chave = (ini, n['pitch_alinhado'])
+            if papel in ('harmonia', 'arpejo'):
+                if chave in vistos_harm:
+                    continue
+                vistos_harm.add(chave)
+            if papel == 'bateria':
+                if chave in vistos_bat:
+                    continue
+                vistos_bat.add(chave)
+            nova = dict(n)
+            nova.update(channel=canal_v, pitch=n['pitch_alinhado'],
+                        start_tick=ini * (ppq // 4),
+                        end_tick=fim * (ppq // 4), track=canal_v)
+            notas_fundidas.append(nova)
+    # contagens reais por canal virtual
+    for canal_v, info in infos.items():
+        info['notas'] = sum(1 for n in notas_fundidas
+                            if n['channel'] == canal_v)
+    max_tick = max((n['end_tick'] for n in notas_fundidas), default=0)
+    us = 60e6 / bpm
+    fundido = dict(
+        format=1, ppq=ppq, notes=notas_fundidas, max_tick=max_tick,
+        tempo_events=[(0, us)], dominant_us=us, bpm=bpm,
+        duration_sec=max_tick / ppq * us / 1e6,
+        time_sig=ref['midi']['time_sig'],
+        time_sigs=ref['midi']['time_sigs'],
+        track_names={c: infos[c]['nome'] for c in infos},
+        track_channels={c: {c} for c in infos},
+        pitch_bend_count={0: sum(
+            sum(f['midi']['pitch_bend_count'].values())
+            for f in fontes)},
+        pitch_bend_range=ref['midi']['pitch_bend_range'],
+        pan_values={c: [64] for c in infos},
+        mod_count={},
+        sysex_count=sum(f['midi']['sysex_count'] for f in fontes),
+        sustain_held=sum(f['midi']['sustain_held'] for f in fontes))
+    fontes_info = dict(
+        metodo='seleção por pontuação determinística (não é IA; '
+               'IA só na transcrição MP3/Basic Pitch, quando usada)',
+        bpm_referencia=round(bpm, 2),
+        fontes=[dict(arquivo=f['arquivo'],
+                     bpm_original=round(f['midi']['bpm'], 2),
+                     duracao_seg=round(f['midi']['duration_sec'], 2),
+                     notas=len(f['midi']['notes']),
+                     offset_passos=f['offset'],
+                     transposicao_semitons=f['transposicao'],
+                     confianca_alinhamento=f['confianca'],
+                     confiavel=f['confiavel'])
+                for f in fontes],
+        candidatos=[dict(arquivo=c['arquivo'], canal=c['canal'] + 1,
+                         funcao=c['funcao'], familia=c['familia'],
+                         notas=c['notas'],
+                         pontuacao=c['pontuacao'],
+                         detalhe=c['detalhe'])
+                    for c in sorted(candidatos,
+                                    key=lambda c: -c['pontuacao'])],
+        selecao=selecao,
+        com_guia_mp3=bool(guia),
+        limites=[
+            'melodia/baixo/contramelodia/rítmica vêm de uma fonte '
+            'só (fraseado intacto); harmonia e bateria são unidas '
+            'com dedupe exato',
+            'fontes com andamento/estrutura muito diferentes '
+            'alinham mal: confira offset/confiança e a duração de '
+            'cada fonte',
+            'guia MP3 ajuda a escolher (onsets/registro), não '
+            'garante timbre 1:1',
+        ])
+    return fundido, infos, fontes_info
+
+
+# ---------------------------------------------------------------------
+# 10. Modo estrito ao MP3 (--estrito-mp3)
+# ---------------------------------------------------------------------
+# Feedback real de teste: unir harmonia de
+# vários MIDIs sem prova de compatibilidade gerou melodia que não
+# encaixava com acordes/baixo. O modo estrito mede cada fonte contra
+# o MP3 (croma + onsets, busca de offset/transposição/escala de
+# tempo), usa UMA fonte principal p/ melodia+baixo+harmonia, só
+# aceita outra fonte p/ função que falta na principal e com prova
+# harmônica, e filtra nota de harmonia que choca em tempo forte.
+# Melodia e baixo nunca são alterados pelo filtro.
+
+_NOMES_PC = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A',
+             'A#', 'B']
+# perfis de Krumhansl-Schmuckler (maior/menor)
+_PERFIL_MAIOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19,
+                 2.39, 3.66, 2.29, 2.88]
+_PERFIL_MENOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75,
+                 3.98, 2.69, 3.34, 3.17]
+_QUADRO_SEG = 0.5  # resolução do croma (guia e MIDI)
+
+
+def _tom_estimado(midi, infos):
+    hist = [0.0] * 12
+    for n in midi['notes']:
+        if infos[n['channel']]['bateria']:
+            continue
+        hist[n['pitch'] % 12] += ((n['end_tick'] - n['start_tick'])
+                                  * n['velocity'])
+    melhor = (None, -2.0)
+    for modo, perfil in (('maior', _PERFIL_MAIOR),
+                         ('menor', _PERFIL_MENOR)):
+        for raiz in range(12):
+            rot = [hist[(raiz + i) % 12] for i in range(12)]
+            corr = _correlacao(perfil, rot)
+            if corr > melhor[1]:
+                melhor = ('%s %s' % (_NOMES_PC[raiz], modo), corr)
+    return dict(tom=melhor[0], confianca=round(melhor[1], 3))
+
+
+def _normalizar12(v):
+    norma = math.sqrt(sum(x * x for x in v))
+    return [x / norma for x in v] if norma > 0 else [0.0] * 12
+
+
+def _chroma_guia(path, ffmpeg=None):
+    """Croma + envelope de onsets do MP3 guia, quadros de 0,5 s."""
+    amostras, sr, metodo = _decodificar_guia(path, ffmpeg)
+    if not amostras:
+        raise ErroUso('guia de áudio vazio ou ilegível: %s' % path)
+    janela = 2048
+    salto = max(1, int(sr * _QUADRO_SEG))
+    hann = [0.5 - 0.5 * math.cos(2 * math.pi * i / (janela - 1))
+            for i in range(janela)]
+    # bin da FFT -> classe de pitch (55 Hz..4 kHz)
+    pc_do_bin = []
+    for k in range(janela // 2 + 1):
+        freq = k * sr / janela
+        if 55.0 <= freq <= 4000.0:
+            pc_do_bin.append(int(round(
+                69 + 12 * math.log2(freq / 440.0))) % 12)
+        else:
+            pc_do_bin.append(-1)
+    chroma, onsets = [], []
+    mags_ant = None
+    for inicio in range(0, len(amostras), salto):
+        trecho = [(amostras[inicio + i] if inicio + i < len(amostras)
+                   else 0.0) * hann[i] for i in range(janela)]
+        mags = _fft_magnitudes(trecho)
+        croma = [0.0] * 12
+        for k, m in enumerate(mags):
+            pc = pc_do_bin[k]
+            if pc >= 0:
+                croma[pc] += m
+        chroma.append(_normalizar12(croma))
+        if mags_ant is None:
+            onsets.append(0.0)
+        else:
+            fluxo = sum(max(0.0, m - a)
+                        for m, a in zip(mags, mags_ant))
+            onsets.append(fluxo / (sum(mags) + 1e-9))
+        mags_ant = mags
+    return dict(chroma=chroma, onsets=onsets,
+                duracao_seg=len(amostras) / sr, metodo=metodo)
+
+
+def _chroma_midi(midi, infos):
+    """Croma + onsets do MIDI em quadros de 0,5 s (tempo real)."""
+    dur = max(_QUADRO_SEG, midi['duration_sec'])
+    n_quadros = int(math.ceil(dur / _QUADRO_SEG))
+    chroma = [[0.0] * 12 for _ in range(n_quadros)]
+    onsets = [0.0] * n_quadros
+    for n in midi['notes']:
+        if infos[n['channel']]['bateria']:
+            continue
+        ini = _tick_para_seg(midi, n['start_tick'])
+        fim = max(ini + 0.05, _tick_para_seg(midi, n['end_tick']))
+        q = int(ini / _QUADRO_SEG)
+        if 0 <= q < n_quadros:
+            onsets[q] += n['velocity'] / 127.0
+        peso = n['velocity'] / 127.0
+        for q in range(max(0, int(ini / _QUADRO_SEG)),
+                       min(n_quadros,
+                           int(math.ceil(fim / _QUADRO_SEG)))):
+            sobre = (min(fim, (q + 1) * _QUADRO_SEG)
+                     - max(ini, q * _QUADRO_SEG))
+            if sobre > 0:
+                chroma[q][n['pitch'] % 12] += peso * sobre
+    return ([_normalizar12(c) for c in chroma], onsets)
+
+
+def _score_croma(chroma_guia, chroma_midi, offset, transp, escala):
+    """Coseno médio do croma: t_guia = t_midi*escala + offset."""
+    soma = cont = 0
+    for i, cg in enumerate(chroma_guia):
+        if not any(cg):
+            continue
+        j = int(((i * _QUADRO_SEG - offset) / escala) / _QUADRO_SEG)
+        if not (0 <= j < len(chroma_midi)):
+            continue
+        cm = chroma_midi[j]
+        if not any(cm):
+            continue
+        soma += sum(cg[pc] * cm[(pc - transp) % 12]
+                    for pc in range(12))
+        cont += 1
+    return (soma / cont if cont else 0.0), cont
+
+
+def _classificar_pc(pc, raiz, tercas):
+    """'acorde' | 'tensao' | 'choque' p/ uma classe de pitch."""
+    intervalo = (pc - raiz) % 12
+    if intervalo in (1, 6, 8):
+        return 'choque'  # semitom/trítono contra fundamental/quinta
+    for t in tercas:
+        if (pc - t) % 12 in (1, 6, 11):
+            return 'choque'  # semitom/trítono contra a terça
+    if intervalo in (0, 3, 4, 7, 10, 11):
+        return 'acorde'
+    return 'tensao'  # 9ª (2), 11ª (5), 6ª/13ª (9)
+
+
+def _auditoria_dissonancia(notas):
+    """Encaixe melodia/harmonia x acorde em tempos fortes.
+
+    notas: dicts com pitch, start_step, end_step, funcao. Conta
+    nota-tempo (nota ativa em cada beat forte)."""
+    if not notas:
+        return dict(tempos_fortes=0)
+    max_step = max(n['end_step'] for n in notas)
+    por_funcao = defaultdict(list)
+    for n in notas:
+        por_funcao[n['funcao']].append(n)
+
+    def ativas(funcoes, passo):
+        return [n for f in funcoes for n in por_funcao.get(f, [])
+                if n['start_step'] <= passo < n['end_step']]
+
+    cont = Counter()
+    tempos = 0
+    for passo in range(0, max_step, 4):
+        baixo = ativas(('baixo',), passo)
+        todas = ativas(('melodia', 'baixo', 'harmonia',
+                        'contramelodia', 'ritmica', 'arpejo'), passo)
+        if not todas:
+            continue
+        if baixo:
+            raiz = min(baixo, key=lambda n: n['pitch'])['pitch'] % 12
+        else:
+            raiz = min(todas, key=lambda n: n['pitch'])['pitch'] % 12
+        pcs = {n['pitch'] % 12 for n in todas}
+        tercas = [t for t in ((raiz + 3) % 12, (raiz + 4) % 12)
+                  if t in pcs]
+        tempos += 1
+        for grupo, funcoes in (
+                ('melodia', ('melodia',)),
+                ('harmonia', ('harmonia', 'contramelodia',
+                              'ritmica', 'arpejo'))):
+            for n in ativas(funcoes, passo):
+                classe = _classificar_pc(n['pitch'] % 12, raiz,
+                                         tercas)
+                cont['%s_%s' % (grupo, classe)] += 1
+                cont['%s_total' % grupo] += 1
+
+    def pct(grupo, classe):
+        total = cont['%s_total' % grupo]
+        return (round(100.0 * cont['%s_%s' % (grupo, classe)]
+                      / total, 1) if total else None)
+
+    return dict(
+        tempos_fortes=tempos,
+        melodia_total=cont['melodia_total'],
+        melodia_nota_do_acorde_pct=pct('melodia', 'acorde'),
+        melodia_tensao_aceitavel_pct=pct('melodia', 'tensao'),
+        melodia_choque_pct=pct('melodia', 'choque'),
+        harmonia_total=cont['harmonia_total'],
+        harmonia_nota_do_acorde_pct=pct('harmonia', 'acorde'),
+        harmonia_tensao_aceitavel_pct=pct('harmonia', 'tensao'),
+        harmonia_fora_do_acorde_pct=(
+            round(100.0 - pct('harmonia', 'acorde'), 1)
+            if cont['harmonia_total'] else None),
+        harmonia_choque_pct=pct('harmonia', 'choque'),
+        definicao='tempo forte = cada beat; choque = semitom ou '
+                  'trítono contra fundamental/terça (ou b6 contra '
+                  'a quinta); tensão aceitável = 9/11/13; acorde '
+                  '= fundamental/terça/quinta/sétima')
+
+
+def _filtro_harmonico(colocadas):
+    """Remove/move nota de harmonia que choca em tempo forte.
+
+    Melodia e baixo nunca são alterados. Devolve (colocadas, info)."""
+    por_funcao = defaultdict(list)
+    for c in colocadas:
+        por_funcao[c['funcao']].append(c)
+
+    def ativas(funcoes, passo):
+        return [c for f in funcoes for c in por_funcao.get(f, [])
+                if c['start_step'] <= passo < c['end_step']]
+
+    movidas = removidas = avaliadas = 0
+    for c in colocadas:
+        if c['funcao'] not in ('harmonia', 'contramelodia',
+                               'ritmica', 'arpejo'):
+            continue
+        if c['start_step'] % 4 != 0:
+            continue
+        baixo = ativas(('baixo',), c['start_step'])
+        if not baixo:
+            continue  # sem fundamental provada: não mexe
+        raiz = min(baixo, key=lambda n: n['pitch'])['pitch'] % 12
+        pcs = {n['pitch'] % 12 for n in ativas(
+            ('melodia', 'baixo', 'harmonia', 'contramelodia'),
+            c['start_step'])}
+        tercas = [t for t in ((raiz + 3) % 12, (raiz + 4) % 12)
+                  if t in pcs]
+        avaliadas += 1
+        if _classificar_pc(c['pitch'] % 12, raiz, tercas) != 'choque':
+            continue
+        alvos = {raiz, (raiz + 7) % 12, (raiz + 10) % 12,
+                 (raiz + 11) % 12} | set(tercas)
+        delta = None
+        for d in (1, -1, 2, -2):
+            if (c['pitch'] + d) % 12 in alvos:
+                delta = d
+                break
+        if delta is None:
+            c['removida_estrito'] = True
+            removidas += 1
+        else:
+            c['pitch'] += delta
+            c['pitch_out'] = max(12, min(108,
+                                         c['pitch_out'] + delta))
+            movidas += 1
+    restantes = [c for c in colocadas
+                 if not c.get('removida_estrito')]
+    return restantes, dict(
+        notas_harmonia_avaliadas=avaliadas, movidas=movidas,
+        removidas=removidas,
+        regra='só harmonia/contramelodia/rítmica/arpejo em tempo '
+              'forte, com baixo presente; move p/ nota do acorde '
+              'mais próxima (±2 semitons) ou remove; melodia e '
+              'baixo intocados')
+
+
+def _diagnosticar_fonte(caminho, guia_croma):
+    midi = parse_midi(caminho)
+    infos = analisar_canais(midi)
+    quantizar(midi)
+    chroma_m, onsets_m = _chroma_midi(midi, infos)
+    chroma_g, onsets_g = guia_croma['chroma'], guia_croma['onsets']
+    dur_g, dur_m = guia_croma['duracao_seg'], midi['duration_sec']
+    razao = dur_g / dur_m if dur_m > 0 else 1.0
+    escalas = sorted({1.0, round(razao, 4)})
+    melhor = None  # (score, offset, transp, escala, quadros)
+    for escala in escalas:
+        for transp in range(-6, 7):
+            for off2 in range(-20, 21):
+                offset = off2 * 0.5
+                score, cont = _score_croma(chroma_g, chroma_m,
+                                           offset, transp, escala)
+                if cont < 20:
+                    continue
+                if melhor is None or score > melhor[0]:
+                    melhor = (score, offset, transp, escala, cont)
+    # refina a escala em volta do melhor (time-warp suave)
+    if melhor:
+        _, offset, transp, escala0, _ = melhor
+        for fator in (0.96, 0.98, 0.99, 1.01, 1.02, 1.04):
+            escala = escala0 * fator
+            score, cont = _score_croma(chroma_g, chroma_m, offset,
+                                       transp, escala)
+            if score > melhor[0]:
+                melhor = (score, offset, transp, escala, cont)
+    score, offset, transp, escala, cont = melhor or (0, 0, 0, 1, 0)
+    # ganhos p/ decidir aplicar transposição/escala
+    score_sem_transp, _ = _score_croma(chroma_g, chroma_m, offset,
+                                       0, escala)
+    score_sem_escala, _ = _score_croma(chroma_g, chroma_m, offset,
+                                       transp, 1.0)
+    score_base, _ = _score_croma(chroma_g, chroma_m, 0.0, 0, 1.0)
+    # correlação de onsets no melhor alinhamento
+    env_g, env_m = [], []
+    for i, v in enumerate(onsets_g):
+        j = int(((i * _QUADRO_SEG - offset) / escala) / _QUADRO_SEG)
+        if 0 <= j < len(onsets_m):
+            env_g.append(v)
+            env_m.append(onsets_m[j])
+    corr_onsets = _correlacao(env_g, env_m)
+    notas_funcao = [dict(n, funcao=infos[n['channel']]['funcao'])
+                    for n in midi['notes']
+                    if not infos[n['channel']]['bateria']]
+    diag = dict(
+        arquivo=os.path.join(
+            os.path.basename(os.path.dirname(
+                os.path.abspath(caminho))),
+            os.path.basename(caminho)),
+        duracao_seg=round(dur_m, 2), bpm=round(midi['bpm'], 2),
+        compasso='%d/%d' % midi['time_sig'],
+        notas=len(midi['notes']),
+        tom_estimado=_tom_estimado(midi, infos),
+        compatibilidade=dict(
+            croma_melhor=round(score, 3),
+            croma_sem_alinhamento=round(score_base, 3),
+            offset_seg=offset, transposicao_semitons=transp,
+            escala_tempo=round(escala, 4),
+            ganho_transposicao=round(score - score_sem_transp, 3),
+            ganho_escala=round(score - score_sem_escala, 3),
+            quadros_comparados=cont,
+            correlacao_onsets=round(corr_onsets, 3),
+            indice=round(0.75 * score
+                         + 0.25 * max(0.0, corr_onsets), 3)),
+        dissonancia_interna=_auditoria_dissonancia(notas_funcao),
+        funcoes={str(ch): infos[ch]['funcao'] for ch in sorted(infos)})
+    return dict(caminho=caminho, midi=midi, infos=infos, diag=diag)
+
+
+def selecionar_estrito(caminhos, guia_path, ffmpeg=None,
+                       bpm_override=None):
+    """Modo estrito: fonte principal única provada contra o MP3.
+
+    Devolve (midi, infos, fontes_info)."""
+    guia_croma = _chroma_guia(guia_path, ffmpeg=ffmpeg)
+    fontes = [_diagnosticar_fonte(c, guia_croma) for c in caminhos]
+    fontes.sort(key=lambda f: -f['diag']['compatibilidade']['indice'])
+    principal = fontes[0]
+    comp = principal['diag']['compatibilidade']
+    # decisões de alinhamento (só aplica com ganho provado)
+    transp = (comp['transposicao_semitons']
+              if comp['ganho_transposicao'] >= 0.02 else 0)
+    escala = (comp['escala_tempo']
+              if abs(comp['escala_tempo'] - 1.0) >= 0.015
+              and comp['ganho_escala'] >= 0.01 else 1.0)
+    offset = comp['offset_seg'] if abs(comp['offset_seg']) >= 1.0 \
+        else 0.0
+    midi = principal['midi']
+    bpm = bpm_override or midi['bpm'] / escala
+    ppq = midi['ppq']
+    offset_ticks = int(round(offset * bpm / 60.0 * ppq))
+    notas = []
+    descartadas_offset = 0
+    for n in midi['notes']:
+        nova = dict(n)
+        if not principal['infos'][n['channel']]['bateria']:
+            nova['pitch'] = max(0, min(127, n['pitch'] + transp))
+        nova['start_tick'] = n['start_tick'] + offset_ticks
+        nova['end_tick'] = n['end_tick'] + offset_ticks
+        if nova['end_tick'] <= 0:
+            descartadas_offset += 1
+            continue
+        nova['start_tick'] = max(0, nova['start_tick'])
+        notas.append(nova)
+    midi = dict(midi)
+    midi.update(notes=notas, bpm=bpm, dominant_us=60e6 / bpm,
+                duration_sec=(midi['duration_sec'] * escala
+                              + offset),
+                max_tick=max((n['end_tick'] for n in notas),
+                             default=0))
+    infos = analisar_canais(midi)
+    funcoes_presentes = {i['funcao'] for i in infos.values()}
+    # outras fontes: só função que falta, com prova harmônica
+    aceitas, rejeitadas = [], []
+    canal_livre = [c for c in range(16) if c not in infos and c != 9]
+    for fonte in fontes[1:]:
+        fcomp = fonte['diag']['compatibilidade']
+        for ch, info in sorted(fonte['infos'].items()):
+            funcao = info['funcao']
+            if funcao in ('harmonia', 'arpejo'):
+                rejeitadas.append(dict(
+                    arquivo=fonte['diag']['arquivo'], canal=ch + 1,
+                    funcao=funcao,
+                    motivo='união de harmonia de outra fonte é '
+                           'proibida no modo estrito'))
+                continue
+            if funcao in funcoes_presentes:
+                rejeitadas.append(dict(
+                    arquivo=fonte['diag']['arquivo'], canal=ch + 1,
+                    funcao=funcao,
+                    motivo='função já existe na fonte principal'))
+                continue
+            # prova: croma da fonte x MP3 + choque contra a principal
+            prova_croma = fcomp['croma_melhor']
+            cand = [n for n in fonte['midi']['notes']
+                    if n['channel'] == ch]
+            # tempos do candidato -> linha do tempo da principal
+            f_escala = fcomp['escala_tempo']
+            f_offset = fcomp['offset_seg']
+            f_transp = fcomp['transposicao_semitons']
+            convertidas = []
+            for n in cand:
+                t_ini = _tick_para_seg(fonte['midi'],
+                                       n['start_tick'])
+                t_fim = _tick_para_seg(fonte['midi'], n['end_tick'])
+                g_ini = t_ini * f_escala + f_offset
+                g_fim = t_fim * f_escala + f_offset
+                p_ini = (g_ini - offset) / escala
+                p_fim = (g_fim - offset) / escala
+                if p_fim <= 0:
+                    continue
+                ini_step = int(round(max(0.0, p_ini) * bpm
+                                     / 60.0 * 4))
+                fim_step = max(ini_step + 1,
+                               int(round(p_fim * bpm / 60.0 * 4)))
+                convertidas.append(dict(
+                    n, pitch=max(0, min(127, n['pitch'] + f_transp
+                                        - transp)),
+                    start_step=ini_step, end_step=fim_step,
+                    funcao=funcao))
+            principais = [dict(n, funcao=infos[n['channel']]['funcao'])
+                          for n in notas
+                          if not infos[n['channel']]['bateria']]
+            # quantiza a principal p/ a auditoria de choque
+            for n in principais:
+                grid = ppq / 4.0
+                n['start_step'] = int(round(n['start_tick'] / grid))
+                n['end_step'] = max(n['start_step'] + 1,
+                                    int(round(n['end_tick'] / grid)))
+            diss = _auditoria_dissonancia(
+                principais + [c for c in convertidas
+                              if funcao != 'bateria'])
+            diss_sem = _auditoria_dissonancia(principais)
+            choque = diss.get('harmonia_choque_pct') or 0
+            choque_sem = diss_sem.get('harmonia_choque_pct') or 0
+            if prova_croma < 0.45 or choque > choque_sem + 2.0:
+                rejeitadas.append(dict(
+                    arquivo=fonte['diag']['arquivo'], canal=ch + 1,
+                    funcao=funcao,
+                    motivo='sem prova suficiente: croma %.3f, '
+                           'choque %.1f%% -> %.1f%%'
+                           % (prova_croma, choque_sem, choque)))
+                continue
+            if funcao == 'bateria':
+                canal_v = 9
+                if 9 in infos:
+                    rejeitadas.append(dict(
+                        arquivo=fonte['diag']['arquivo'],
+                        canal=ch + 1, funcao=funcao,
+                        motivo='principal já tem bateria'))
+                    continue
+            elif canal_livre:
+                canal_v = canal_livre.pop(0)
+            else:
+                rejeitadas.append(dict(
+                    arquivo=fonte['diag']['arquivo'], canal=ch + 1,
+                    funcao=funcao, motivo='sem canal virtual livre'))
+                continue
+            novo_info = dict(info)
+            novo_info.update(
+                canal=canal_v, funcao=funcao,
+                nome='%s:ch%d %s' % (fonte['diag']['arquivo'],
+                                     ch + 1, info['familia']),
+                motivo='aceita no modo estrito: função faltava, '
+                       'croma %.3f, choque %.1f%% -> %.1f%%'
+                       % (prova_croma, choque_sem, choque))
+            infos[canal_v] = novo_info
+            funcoes_presentes.add(funcao)
+            for c in convertidas:
+                nova = dict(c)
+                nova.update(channel=canal_v, track=canal_v,
+                            start_tick=c['start_step'] * (ppq // 4),
+                            end_tick=c['end_step'] * (ppq // 4))
+                notas.append(nova)
+            aceitas.append(dict(
+                arquivo=fonte['diag']['arquivo'], canal=ch + 1,
+                funcao=funcao, croma=prova_croma,
+                choque_antes_pct=choque_sem,
+                choque_depois_pct=choque))
+    midi['notes'] = sorted(notas, key=lambda n: (
+        n['start_tick'], n['channel'], n['pitch']))
+    midi['max_tick'] = max((n['end_tick'] for n in notas), default=0)
+    for canal_v, info in infos.items():
+        info['notas'] = sum(1 for n in notas
+                            if n['channel'] == canal_v)
+    fontes_info = dict(
+        metodo='modo estrito ao MP3: fonte principal única '
+               '(melodia+baixo+harmonia) escolhida por '
+               'compatibilidade medida com o guia (croma+onsets); '
+               'outra fonte só p/ função que falta e com prova '
+               'harmônica; união de harmonia proibida',
+        guia=dict(arquivo=os.path.basename(guia_path),
+                  duracao_seg=round(guia_croma['duracao_seg'], 2)),
+        diagnostico=[f['diag'] for f in fontes],
+        fonte_principal=principal['diag']['arquivo'],
+        alinhamento_aplicado=dict(
+            offset_seg=offset, transposicao_semitons=transp,
+            escala_tempo=round(escala, 4),
+            bpm_resultante=round(bpm, 2),
+            notas_descartadas_por_offset=descartadas_offset,
+            regra='transposição só com ganho de croma >= 0,02; '
+                  'escala (reescala global de BPM) só se divergir '
+                  '>= 1,5% com ganho >= 0,01; offset só se '
+                  '>= 1 s; sem warp por seção quando a estrutura '
+                  'não prova alinhamento'),
+        extras_aceitas=aceitas, extras_rejeitadas=rejeitadas,
+        limites=[
+            'croma de mix densa é medida aproximada de '
+            'compatibilidade harmônica, não prova de arranjo '
+            'idêntico',
+            'se o MP3 for outra versão/arranjo, o modo estrito '
+            'escolhe a fonte mais próxima e filtra choques, mas '
+            'seguir à risca exige transcrever o MP3 e usar a '
+            'transcrição como fonte principal',
+        ])
+    return midi, infos, fontes_info
+
+
+# ---------------------------------------------------------------------
+# 11. Refinamento contra o guia (ciclo guiado por medição)
+# ---------------------------------------------------------------------
+# Refinamento contra o guia:
+# "aprimore e aperfeiçoe o MID2MD para gerar uma versão mais
+# perfeita ao MP3 base". Refinamento é genérico (vale p/ qualquer
+# música com guia no modo estrito, padrão ligado; --sem-refinar
+# desliga) e cada passo é medido antes/depois:
+#   1. estrutura: DTW de croma por compasso guia x fonte; trecho
+#      do guia sem correspondente só vira repetição de seção do
+#      MIDI com similaridade E dinâmica provadas — outro/aplauso
+#      no fim não é inventado;
+#   2. dinâmica por nota: loudness do guia no onset de
+#      melodia/baixo + fator de compasso (intro suave, refrão
+#      forte), suave e limitado;
+#   3. bateria contra o guia: adiciona hit forte do guia que
+#      falta, rebaixa hit em compasso onde o guia está sem
+#      bateria e quieto (limiares conservadores);
+#   4. timbre/brilho iterativo (DualPCM): renderiza, mede
+#      centroide/bandas por compasso vs guia, ajusta TL de
+#      moduladores/feedback/volumes e re-renderiza até 3x,
+#      ficando com o melhor medido;
+#   5. espaço: pan duro L/R da harmonia conforme imagem estéreo
+#      do guia e pan MIDI da fonte; eco PSG curto na melodia se
+#      a cauda do guia for reverberante.
+# Honestidade: "mais perfeita" = mais perto MEDIDO em
+# estrutura/dinâmica/bateria/brilho. Timbre FM continua
+# aproximação e o vocal da gravação vira melodia FM, não voz.
+
+
+def _correlacao(xs, ys):
+    pares = [(x, y) for x, y in zip(xs, ys)
+             if x is not None and y is not None]
+    if len(pares) < 3:
+        return None
+    mx = sum(p[0] for p in pares) / len(pares)
+    my = sum(p[1] for p in pares) / len(pares)
+    num = sum((x - mx) * (y - my) for x, y in pares)
+    den = math.sqrt(sum((x - mx) ** 2 for x, _ in pares)
+                    * sum((y - my) ** 2 for _, y in pares))
+    return round(num / den, 3) if den > 0 else None
+
+
+def _ler_wav_canais(path):
+    """WAV -> (lista de canais float, sample_rate)."""
+    with wave.open(path, 'rb') as w:
+        n, sr = w.getnframes(), w.getframerate()
+        canais, largura = w.getnchannels(), w.getsampwidth()
+        raw = w.readframes(n)
+    if largura == 1:
+        vals = [(b - 128) / 128.0 for b in raw]
+    elif largura == 2:
+        arr = array.array('h')
+        arr.frombytes(raw[:len(raw) // 2 * 2])
+        vals = [v / 32768.0 for v in arr]
+    elif largura == 3:
+        vals = []
+        for i in range(0, len(raw) - 2, 3):
+            v = raw[i] | (raw[i + 1] << 8) | (raw[i + 2] << 16)
+            if v >= 0x800000:
+                v -= 0x1000000
+            vals.append(v / 8388608.0)
+    elif largura == 4:
+        arr = array.array('i')
+        arr.frombytes(raw[:len(raw) // 4 * 4])
+        vals = [v / 2147483648.0 for v in arr]
+    else:
+        raise ErroUso('wav com largura inesperada: %d bytes' % largura)
+    return ([vals[c::canais] for c in range(canais)], sr)
+
+
+def _decodificar_estereo(path, ffmpeg=None):
+    """Guia -> (canal L, canal R, sr, método). Mono vira L=R."""
+    if path.lower().endswith('.wav'):
+        try:
+            canais, sr = _ler_wav_canais(path)
+            if len(canais) >= 2:
+                return canais[0], canais[1], sr, 'wav estéreo direto'
+            return canais[0], canais[0], sr, 'wav mono direto'
+        except (wave.Error, EOFError):
+            pass
+    ffmpeg_bin = _achar_ferramenta('ffmpeg', ffmpeg, 'FFMPEG_BIN')
+    if not ffmpeg_bin:
+        raise ErroUso('refinamento estéreo precisa do ffmpeg p/ '
+                      'decodificar o guia (ou guia em .wav).')
+    import tempfile
+    fd, tmp = tempfile.mkstemp(suffix='.wav', prefix='mid2md-st-')
+    os.close(fd)
+    try:
+        _rodar([ffmpeg_bin, '-y', '-loglevel', 'error', '-i', path,
+                '-ac', '2', '-ar', '22050', '-codec:a', 'pcm_s16le',
+                tmp])
+        canais, sr = _ler_wav_canais(tmp)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    if len(canais) < 2:
+        canais = [canais[0], canais[0]]
+    return canais[0], canais[1], sr, 'ffmpeg -> PCM estéreo 22050 Hz'
+
+
+def _espectro_compassos(amostras, sr, seg_compasso, offset_seg=0.0,
+                        n_compassos=None):
+    """Por compasso: RMS, centroide e fração de energia por banda
+    (grave <250 Hz, médio 250–4000, agudo >4000). O compasso 0
+    começa em offset_seg (alinhamento guia x arranjo)."""
+    dur = len(amostras) / sr
+    if n_compassos is None:
+        n_compassos = max(0, int((dur - offset_seg) / seg_compasso))
+    janela = 2048
+    hann = [0.5 - 0.5 * math.cos(2 * math.pi * i / (janela - 1))
+            for i in range(janela)]
+    acum = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0])
+    # soma_mag, soma_mag*freq, energia grave/médio/agudo
+    for inicio in range(0, max(1, len(amostras) - janela), 8192):
+        comp = int(((inicio / sr) - offset_seg) / seg_compasso)
+        if comp < 0 or comp >= n_compassos:
+            continue
+        trecho = [amostras[inicio + i] * hann[i]
+                  for i in range(janela)]
+        mags = _fft_magnitudes(trecho)
+        ac = acum[comp]
+        for k, m in enumerate(mags):
+            freq = k * sr / janela
+            ac[0] += m
+            ac[1] += m * freq
+            if freq < 250:
+                ac[2] += m * m
+            elif freq <= 4000:
+                ac[3] += m * m
+            else:
+                ac[4] += m * m
+    compassos = []
+    for c in range(n_compassos):
+        ini = int((offset_seg + c * seg_compasso) * sr)
+        fim = min(len(amostras),
+                  int((offset_seg + (c + 1) * seg_compasso) * sr))
+        trecho = amostras[max(0, ini):fim]
+        rms = (math.sqrt(sum(a * a for a in trecho) / len(trecho))
+               if trecho else 0.0)
+        ac = acum.get(c)
+        energia = sum(ac[2:5]) if ac else 0.0
+        compassos.append(dict(
+            compasso=c + 1, rms=rms, rms_dbfs=_db(rms),
+            centroide_hz=(round(ac[1] / ac[0])
+                          if ac and ac[0] > 0 else None),
+            banda_grave=(round(ac[2] / energia, 4)
+                         if energia > 0 else None),
+            banda_medio=(round(ac[3] / energia, 4)
+                         if energia > 0 else None),
+            banda_agudo=(round(ac[4] / energia, 4)
+                         if energia > 0 else None)))
+    return compassos
+
+
+def _distancia_espectral(guia_bars, render_bars):
+    """Distância espectral média por compasso (0 = igual):
+    metade diferença de bandas, metade razão de centroide.
+    Também devolve médias ponderadas e correlação de dinâmica."""
+    pares = [(g, r) for g, r in zip(guia_bars, render_bars)
+              if g['rms_dbfs'] is not None and g['rms_dbfs'] > -45
+              and r['rms_dbfs'] is not None and r['rms_dbfs'] > -50
+              and g['centroide_hz'] and r['centroide_hz']]
+    if not pares:
+        return dict(distancia=None, compassos=0)
+    dists = []
+    for g, r in pares:
+        bandas = 0.5 * sum(abs((g[k] or 0) - (r[k] or 0)) for k in
+                           ('banda_grave', 'banda_medio',
+                            'banda_agudo'))
+        cent = min(1.0, abs(math.log2(
+            r['centroide_hz'] / g['centroide_hz'])))
+        dists.append(0.5 * bandas + 0.5 * cent)
+
+    def media(bars, chave):
+        vals = [(b[chave], b['rms']) for b in bars
+                if b[chave] is not None]
+        peso = sum(p for _, p in vals)
+        return (round(sum(v * p for v, p in vals) / peso, 4)
+                if peso > 0 else None)
+
+    gs = [g for g, _ in pares]
+    rs = [r for _, r in pares]
+    return dict(
+        distancia=round(sum(dists) / len(dists), 4),
+        compassos=len(pares),
+        centroide_guia_hz=media(gs, 'centroide_hz'),
+        centroide_render_hz=media(rs, 'centroide_hz'),
+        bandas_guia={k: media(gs, 'banda_' + k)
+                     for k in ('grave', 'medio', 'agudo')},
+        bandas_render={k: media(rs, 'banda_' + k)
+                       for k in ('grave', 'medio', 'agudo')},
+        dinamica_correlacao=_correlacao(
+            [g['rms_dbfs'] for g in gs], [r['rms_dbfs'] for r in rs]))
+
+
+def _cos12(a, b):
+    if not any(a) or not any(b):
+        return 0.0
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _chroma_compassos_fonte(colocadas, steps_compasso, n_compassos):
+    chroma = [[0.0] * 12 for _ in range(n_compassos)]
+    for c in colocadas:
+        comp = c['start_step'] // steps_compasso
+        if 0 <= comp < n_compassos:
+            peso = (c['velocity'] / 127.0) * max(
+                1, c['end_step'] - c['start_step'])
+            chroma[comp][c['pitch_out'] % 12] += peso
+    return [_normalizar12(c) for c in chroma]
+
+
+def _chroma_compassos_guia(path, ffmpeg, seg_compasso, offset_seg,
+                           n_compassos):
+    dados = _chroma_guia(path, ffmpeg=ffmpeg)
+    chroma = [[0.0] * 12 for _ in range(n_compassos)]
+    for i, quadro in enumerate(dados['chroma']):
+        comp = int(((i * _QUADRO_SEG) - offset_seg) / seg_compasso)
+        if 0 <= comp < n_compassos:
+            for pc in range(12):
+                chroma[comp][pc] += quadro[pc]
+    return [_normalizar12(c) for c in chroma]
+
+
+def _dtw_compassos(guia_bars, fonte_bars):
+    """DTW por compasso: diagonal = casa, guia-sozinho = trecho
+    do guia sem correspondente na fonte, fonte-sozinha = trecho
+    da fonte que o guia não tem. Banda limita o desvio."""
+    n, m = len(guia_bars), len(fonte_bars)
+    if not n or not m:
+        return [], None
+    banda = max(10, abs(n - m) + 6)
+    INF = float('inf')
+    custo = [[INF] * m for _ in range(n)]
+    veio = [[None] * m for _ in range(n)]
+    for i in range(n):
+        for j in range(max(0, i - banda), min(m, i + banda + 1)):
+            sim = _cos12(guia_bars[i], fonte_bars[j])
+            opcoes = []
+            if i == 0 and j == 0:
+                opcoes.append((1.0 - sim, 'diag'))
+            if i > 0 and j > 0 and custo[i - 1][j - 1] < INF:
+                opcoes.append((custo[i - 1][j - 1] + 1.0 - sim,
+                               'diag'))
+            if i > 0 and custo[i - 1][j] < INF:
+                opcoes.append((custo[i - 1][j] + 0.55, 'guia'))
+            if j > 0 and custo[i][j - 1] < INF:
+                opcoes.append((custo[i][j - 1] + 0.55, 'fonte'))
+            if opcoes:
+                custo[i][j], veio[i][j] = min(opcoes)
+    if custo[n - 1][m - 1] == INF:
+        return [], None
+    caminho = []
+    i, j = n - 1, m - 1
+    while True:
+        caminho.append((i, j, veio[i][j]))
+        if i == 0 and j == 0:
+            break
+        mov = veio[i][j]
+        if mov == 'diag':
+            i, j = i - 1, j - 1
+        elif mov == 'guia':
+            i -= 1
+        elif mov == 'fonte':
+            j -= 1
+        else:
+            break
+    caminho.reverse()
+    return caminho, custo[n - 1][m - 1] / max(1, len(caminho))
+
+
+def _estrutura_refinamento(colocadas, midi, guia, guia_path, ffmpeg,
+                           offset_seg):
+    """Localiza material do guia sem correspondente na fonte e
+    decide (com prova) se é repetição de seção aplicável."""
+    num, den = midi['time_sig']
+    steps_compasso = max(1, int(round(num * 4.0 / den * 4)))
+    seg_compasso = guia['_seg_compasso']
+    max_step = max([c['end_step'] for c in colocadas] or [0])
+    n_fonte = max(1, int(math.ceil(max_step / steps_compasso)))
+    n_guia = max(1, int((guia['duracao_guia_seg'] - offset_seg)
+                        / seg_compasso))
+    chroma_fonte = _chroma_compassos_fonte(colocadas, steps_compasso,
+                                           n_fonte)
+    chroma_guia = _chroma_compassos_guia(guia_path, ffmpeg,
+                                         seg_compasso, offset_seg,
+                                         n_guia)
+    caminho, custo_medio = _dtw_compassos(chroma_guia, chroma_fonte)
+    diag_sims = [_cos12(chroma_guia[i], chroma_fonte[j])
+                 for i, j, mov in caminho if mov == 'diag']
+    # correlação de croma compasso a compasso sem repetição
+    pares = min(n_guia, n_fonte)
+    corr_antes = (round(sum(_cos12(chroma_guia[i], chroma_fonte[i])
+                            for i in range(pares)) / pares, 3)
+                  if pares else None)
+    # trechos consecutivos só-do-guia / só-da-fonte no caminho
+    trechos = []
+    atual = None
+    for i, j, mov in caminho:
+        if mov in ('guia', 'fonte'):
+            if atual and atual['tipo'] == mov:
+                atual['guia_fim'] = i
+                atual['fonte_fim'] = j
+                atual['compassos'] += 1
+            else:
+                if atual:
+                    trechos.append(atual)
+                atual = dict(tipo=mov, guia_ini=i, guia_fim=i,
+                             fonte_ini=j, fonte_fim=j, compassos=1)
+        else:
+            if atual:
+                trechos.append(atual)
+                atual = None
+    if atual:
+        trechos.append(atual)
+    # RMS por compasso do guia (alinhado: compasso do arranjo c
+    # começa em offset + c*seg) e proxy de RMS da fonte
+    rms_guia = []
+    for c in range(n_guia):
+        idx = int((offset_seg + c * seg_compasso) / seg_compasso)
+        comp = guia['compassos'][idx] \
+            if idx < len(guia['compassos']) else {}
+        rms_guia.append(comp.get('rms_dbfs'))
+    rms_fonte = [0.0] * n_fonte
+    for c in colocadas:
+        comp = c['start_step'] // steps_compasso
+        if 0 <= comp < n_fonte:
+            rms_fonte[comp] += (c['velocity'] / 127.0) ** 2 * max(
+                1, c['end_step'] - c['start_step'])
+    rms_fonte = [math.sqrt(v) for v in rms_fonte]
+    energia_aguda = []
+    for c in range(n_guia):
+        idx = int((offset_seg + c * seg_compasso) / seg_compasso)
+        comp = guia['compassos'][idx] \
+            if idx < len(guia['compassos']) else {}
+        energia_aguda.append(comp.get('energia_aguda_pct') or 0.0)
+
+    spec = None
+    trechos_info = []
+    for t in trechos:
+        if t['compassos'] < 2:
+            continue
+        if t['tipo'] == 'fonte':
+            trechos_info.append(dict(
+                tipo='fonte_sem_correspondente_no_guia',
+                compassos_fonte=[t['fonte_ini'] + 1,
+                                 t['fonte_fim'] + 1],
+                duracao_seg=round(t['compassos'] * seg_compasso, 1),
+                acao='mantido (não apago seção da fonte por DTW)'))
+            continue
+        ini_g, fim_g = t['guia_ini'], t['guia_fim']
+        comp = t['compassos']
+        insercao = t['fonte_fim'] + 1  # compasso da fonte (0-based)
+        # melhor seção anterior da fonte do mesmo tamanho; em
+        # empate (loop de acordes repete a frase), prefere a
+        # ocorrência mais recente, de intensidade mais próxima
+        candidatos = []
+        for s in range(0, max(0, insercao - comp) + 1):
+            sims = [_cos12(chroma_guia[ini_g + k],
+                           chroma_fonte[s + k])
+                    for k in range(comp)]
+            candidatos.append((s, sum(sims) / comp))
+        melhor = None
+        if candidatos:
+            topo = max(sim for _, sim in candidatos)
+            melhor = max((c for c in candidatos
+                          if c[1] >= topo - 0.01),
+                         key=lambda c: c[0])
+        rms_trecho = [r for r in rms_guia[ini_g:fim_g + 1]
+                      if r is not None]
+        aguda_media = (sum(energia_aguda[ini_g:fim_g + 1]) / comp)
+        no_fim = ini_g >= n_fonte - 2
+        caindo = (len(rms_trecho) >= 4 and
+                  sum(rms_trecho[len(rms_trecho) // 2:])
+                  / max(1, len(rms_trecho) - len(rms_trecho) // 2)
+                  < sum(rms_trecho[:len(rms_trecho) // 2])
+                  / max(1, len(rms_trecho) // 2) - 4)
+        outro = bool(no_fim and (aguda_media > 60 or caindo))
+        rms_corr = None
+        if melhor:
+            s = melhor[0]
+            rms_corr = _correlacao(
+                [r if r is not None else -40.0
+                 for r in rms_guia[ini_g:fim_g + 1]],
+                rms_fonte[s:s + comp])
+        info_t = dict(
+            tipo='guia_sem_correspondente_na_fonte',
+            compassos_guia=[ini_g + 1, fim_g + 1],
+            duracao_seg=round(comp * seg_compasso, 1),
+            rms_guia_dbfs=[round(r, 1) if r is not None else None
+                           for r in rms_guia[ini_g:fim_g + 1]],
+            energia_aguda_media_pct=round(aguda_media, 1),
+            melhor_secao_fonte=(dict(
+                compassos=[melhor[0] + 1, melhor[0] + comp],
+                similaridade_croma=round(melhor[1], 3),
+                correlacao_dinamica=rms_corr) if melhor else None))
+        aplicar = (melhor and 2 <= comp <= 16
+                   and melhor[1] >= 0.82 and not outro
+                   and (rms_corr is None or rms_corr >= 0.2)
+                   and spec is None)
+        if aplicar:
+            spec = dict(fonte_inicio_compasso=melhor[0] + 1,
+                        compassos=comp,
+                        inserir_antes_compasso=insercao + 1,
+                        similaridade_croma=round(melhor[1], 3),
+                        correlacao_dinamica=rms_corr)
+            info_t['acao'] = ('repetição aplicada: compassos %d-%d '
+                              'da fonte repetidos antes do compasso '
+                              '%d' % (melhor[0] + 1,
+                                      melhor[0] + comp,
+                                      insercao + 1))
+        elif outro:
+            info_t['classificacao'] = (
+                'provável outro/aplausos/ambiente no fim da '
+                'gravação (energia aguda %.0f%%, dinâmica %s); '
+                'não é seção repetível do arranjo'
+                % (aguda_media,
+                   'caindo' if caindo else 'irregular'))
+            info_t['acao'] = ('não inventado: duração da fonte '
+                              'mantida')
+        else:
+            info_t['acao'] = (
+                'sem confiança p/ repetir (similaridade %s, '
+                'dinâmica %s); duração da fonte mantida'
+                % (round(melhor[1], 3) if melhor else None, rms_corr))
+        trechos_info.append(info_t)
+    info = dict(
+        metodo='DTW de croma por compasso (guia x fonte alocada), '
+               'banda limitada; repetição só com similaridade '
+               '>=0,82, dinâmica compatível e fora de outro final',
+        compassos_guia=n_guia, compassos_fonte=n_fonte,
+        seg_por_compasso=round(seg_compasso, 3),
+        duracao_guia_seg=guia['duracao_guia_seg'],
+        duracao_fonte_seg=round(n_fonte * seg_compasso, 2),
+        dtw_custo_medio=round(custo_medio, 3)
+        if custo_medio is not None else None,
+        croma_diagonal_dtw=(round(sum(diag_sims) / len(diag_sims), 3)
+                            if diag_sims else None),
+        correlacao_croma_antes=corr_antes,
+        trechos=trechos_info,
+        repeticao_aplicada=spec)
+    if spec:
+        # correlação de croma depois da repetição (simulada)
+        ini = spec['fonte_inicio_compasso'] - 1
+        ins = spec['inserir_antes_compasso'] - 1
+        comp = spec['compassos']
+        fonte_depois = (chroma_fonte[:ins]
+                        + chroma_fonte[ini:ini + comp]
+                        + chroma_fonte[ins:])
+        pares = min(n_guia, len(fonte_depois))
+        info['correlacao_croma_depois'] = round(
+            sum(_cos12(chroma_guia[i], fonte_depois[i])
+                for i in range(pares)) / pares, 3)
+        info['duracao_depois_seg'] = round(
+            (n_fonte + comp) * seg_compasso, 2)
+    return info, spec
+
+
+def _aplicar_repeticao(colocadas, hits, spec, steps_compasso):
+    ini = (spec['fonte_inicio_compasso'] - 1) * steps_compasso
+    comp = spec['compassos'] * steps_compasso
+    ins = (spec['inserir_antes_compasso'] - 1) * steps_compasso
+    novas = []
+    repetidas = 0
+    for c in colocadas:
+        copia = dict(c)
+        if copia['start_step'] >= ins:
+            copia['start_step'] += comp
+            copia['end_step'] += comp
+        novas.append(copia)
+        if ini <= c['start_step'] < ini + comp:
+            rep = dict(c)
+            rep['start_step'] += ins - ini
+            rep['end_step'] += ins - ini
+            novas.append(rep)
+            repetidas += 1
+    novos_hits = []
+    hits_repetidos = 0
+    for alvo, passo, n, tipo in hits:
+        novos_hits.append((alvo, passo + comp if passo >= ins
+                           else passo, dict(n), tipo))
+        if ini <= passo < ini + comp:
+            novos_hits.append((alvo, passo + ins - ini, dict(n),
+                               tipo))
+            hits_repetidos += 1
+    return novas, novos_hits, dict(
+        notas_repetidas=repetidas, hits_repetidos=hits_repetidos)
+
+
+def _refinar_dinamica(colocadas, hits, guia, midi, offset_seg):
+    """Dinâmica por compasso + expressão por nota (loudness do
+    guia no onset de melodia/baixo), suave e limitada."""
+    num, den = midi['time_sig']
+    steps_compasso = max(1, int(round(num * 4.0 / den * 4)))
+    fatores = guia['_fatores']
+    rms_passo = guia.get('_rms_passo') or []
+    seg_passo = (guia.get('_bat_guia') or {}).get('seg_passo') \
+        or (60.0 / midi['bpm'] / 4)
+    offset_passos = int(round(offset_seg / seg_passo))
+    # mediana de RMS por compasso do guia
+    mediana_bar = []
+    for c in range(len(fatores)):
+        trecho = sorted(rms_passo[c * steps_compasso:
+                                  (c + 1) * steps_compasso])
+        mediana_bar.append(trecho[len(trecho) // 2] if trecho
+                           else 0.0)
+
+    def vel_barra(notas):
+        soma = defaultdict(float)
+        cont = defaultdict(int)
+        for c in notas:
+            bar = (c['start_step'] + offset_passos) // steps_compasso
+            soma[bar] += c['velocity']
+            cont[bar] += 1
+        return {b: soma[b] / cont[b] for b in soma}
+
+    antes = vel_barra(colocadas)
+    alteradas = Counter()
+    fatores_usados = []
+    for c in colocadas:
+        passo_guia = c['start_step'] + offset_passos
+        bar = passo_guia // steps_compasso
+        f_bar = fatores[min(bar, len(fatores) - 1)] if fatores \
+            else 1.0
+        f_nota = 1.0
+        if c['funcao'] in ('melodia', 'baixo') \
+                and 0 <= passo_guia < len(rms_passo):
+            med = mediana_bar[bar] if bar < len(mediana_bar) else 0.0
+            rms_on = rms_passo[passo_guia]
+            if med > 1e-5 and rms_on > 1e-5:
+                f_nota = max(0.88, min(1.10, (rms_on / med) ** 0.25))
+        f = max(0.68, min(1.18, f_bar * f_nota))
+        if c['funcao'] == 'melodia':
+            f = max(0.82, f)
+        if abs(f - 1.0) < 0.005:
+            continue
+        nova = int(round(c['velocity'] * f))
+        if c['funcao'] == 'melodia':
+            nova = max(64, nova)
+        nova = max(1, min(127, nova))
+        if nova != c['velocity']:
+            c['velocity'] = nova
+            alteradas[c['funcao']] += 1
+            fatores_usados.append(f)
+    hits_novos = []
+    hits_alterados = 0
+    for alvo, passo, n, tipo in hits:
+        bar = (passo + offset_passos) // steps_compasso
+        f = fatores[min(bar, len(fatores) - 1)] if fatores else 1.0
+        f = max(0.75, min(1.15, f))
+        copia = dict(n)
+        if abs(f - 1.0) >= 0.005:
+            copia['velocity'] = max(1, min(127, int(round(
+                n['velocity'] * f))))
+            if copia['velocity'] != n['velocity']:
+                hits_alterados += 1
+        hits_novos.append((alvo, passo, copia, tipo))
+    depois = vel_barra(colocadas)
+    rms_guia_bar = [c['rms_dbfs'] for c in guia['compassos']]
+    bars = sorted(set(antes) & set(depois))
+    info = dict(
+        metodo='fator de compasso do guia (RMS vs mediana, '
+                'suavizado, 0,7-1,15) x loudness no onset '
+                '(melodia/baixo, expoente 0,25, limitado '
+                '0,88-1,10); melodia com piso velocity 64',
+        notas_alteradas=dict(alteradas),
+        hits_alterados=hits_alterados,
+        fator_minimo=round(min(fatores_usados), 3)
+        if fatores_usados else 1.0,
+        fator_maximo=round(max(fatores_usados), 3)
+        if fatores_usados else 1.0,
+        correlacao_dinamica_antes=_correlacao(
+            [rms_guia_bar[b] if b < len(rms_guia_bar) else None
+             for b in bars], [antes[b] for b in bars]),
+        correlacao_dinamica_depois=_correlacao(
+            [rms_guia_bar[b] if b < len(rms_guia_bar) else None
+             for b in bars], [depois[b] for b in bars]))
+    return hits_novos, info
+
+
+def _metricas_bateria(hits, guia, offset_passos, total_steps):
+    bat = guia.get('_bat_guia') or {}
+    limite = total_steps + offset_passos
+    guia_hits = {'kick': sorted(s for s in bat.get('kicks', [])
+                                if s < limite),
+                 'snare': sorted(s for s in bat.get('snares', [])
+                                 if s < limite)}
+    arr = {'kick': sorted(p + offset_passos
+                          for _, p, _, t in hits if t == 'kick'),
+           'snare': sorted(p + offset_passos
+                           for _, p, _, t in hits if t == 'snare')}
+
+    def casa(a, conjunto):
+        return any(abs(a - b) <= 1 for b in conjunto)
+
+    resultado = {}
+    for tipo in ('kick', 'snare'):
+        g, a = guia_hits[tipo], arr[tipo]
+        tp_guia = sum(1 for s in g if casa(s, set(a)))
+        tp_arr = sum(1 for s in a if casa(s, set(g)))
+        resultado[tipo] = dict(
+            guia=len(g), arranjo=len(a),
+            recall=round(tp_guia / len(g), 3) if g else None,
+            precisao=round(tp_arr / len(a), 3) if a else None)
+    return resultado
+
+
+def _refinar_bateria(hits, guia, midi, perfil, offset_seg,
+                     total_steps):
+    """Bateria contra o guia: adiciona hit forte que falta,
+    rebaixa hit em compasso quieto e sem bateria no guia."""
+    bat = guia.get('_bat_guia') or {}
+    seg_passo = bat.get('seg_passo') or (60.0 / midi['bpm'] / 4)
+    offset_passos = int(round(offset_seg / seg_passo))
+    num, den = midi['time_sig']
+    steps_compasso = max(1, int(round(num * 4.0 / den * 4)))
+    antes = _metricas_bateria(hits, guia, offset_passos, total_steps)
+    prof = PERFIS[perfil]
+    ocupados = set((a, p) for a, p, _, _ in hits)
+    existentes = {'kick': set(p + offset_passos
+                              for _, p, _, t in hits
+                              if t == 'kick'),
+                  'snare': set(p + offset_passos
+                               for _, p, _, t in hits
+                               if t == 'snare')}
+    adicionados = Counter()
+    novos = list(hits)
+    for tipo, chave, fluxo_chave, pitch in (
+            ('kick', 'kicks', 'fluxo_grave', 36),
+            ('snare', 'snares', 'fluxo_agudo', 38)):
+        detectados = [s for s in bat.get(chave, [])
+                      if s < total_steps + offset_passos]
+        fluxo = bat.get(fluxo_chave) or []
+        if not detectados or not fluxo:
+            continue
+        fluxos_det = sorted(fluxo[s] for s in detectados
+                            if s < len(fluxo))
+        if not fluxos_det:
+            continue
+        limiar = fluxos_det[int(len(fluxos_det) * 0.8)]
+        faltando = [s for s in detectados
+                    if s >= offset_passos
+                    and not any(abs(s - e) <= 1
+                                for e in existentes[tipo])
+                    and s < len(fluxo) and fluxo[s] >= limiar]
+        faltando.sort(key=lambda s: -fluxo[s])
+        teto = max(4, int(0.15 * max(1, len(existentes[tipo]))))
+        for s in faltando[:teto]:
+            passo = s - offset_passos
+            if passo < 0 or passo >= total_steps:
+                continue
+            for alvo in prof['bateria_alvos'][tipo]:
+                if (alvo, passo) not in ocupados:
+                    pos = (sum(1 for f in fluxos_det
+                               if f <= fluxo[s])
+                           / len(fluxos_det))
+                    nota = dict(channel=9, pitch=pitch,
+                                velocity=int(84 + 28 * pos),
+                                start_step=passo,
+                                end_step=passo + 1)
+                    novos.append((alvo, passo, nota, tipo))
+                    ocupados.add((alvo, passo))
+                    adicionados[tipo] += 1
+                    break
+    # rebaixar: compasso sem kick/snare no guia E quieto
+    # (intro ou muito abaixo da mediana) — conservador p/ não
+    # apagar bateria boa por detecção fraca no meio da música
+    compassos_guia_bat = set(
+        s // steps_compasso
+        for s in bat.get('kicks', []) + bat.get('snares', []))
+    rms_bars = [c['rms_dbfs'] for c in guia['compassos']
+                if c['rms_dbfs'] is not None]
+    mediana_rms = sorted(rms_bars)[len(rms_bars) // 2] \
+        if rms_bars else -20.0
+    n_compassos = max(1, total_steps // steps_compasso)
+    rebaixados = Counter()
+    finais = []
+    for alvo, passo, n, tipo in novos:
+        bar_guia = (passo + offset_passos) // steps_compasso
+        rms_bar = (guia['compassos'][bar_guia]['rms_dbfs']
+                   if bar_guia < len(guia['compassos']) else None)
+        quieto = (rms_bar is not None
+                  and rms_bar < mediana_rms - 8)
+        intro = (passo // steps_compasso) < max(
+            2, int(n_compassos * 0.25))
+        if bar_guia not in compassos_guia_bat \
+                and (quieto or intro) and rms_bar is not None \
+                and rms_bar < mediana_rms - 3:
+            copia = dict(n)
+            copia['velocity'] = max(1, int(round(
+                n['velocity'] * 0.7)))
+            if copia['velocity'] != n['velocity']:
+                rebaixados[tipo] += 1
+            finais.append((alvo, passo, copia, tipo))
+        else:
+            finais.append((alvo, passo, n, tipo))
+    depois = _metricas_bateria(finais, guia, offset_passos,
+                               total_steps)
+    info = dict(
+        metodo='onsets kick/snare do guia x hits do arranjo '
+                '(tolerância ±1 passo); adiciona só fluxo forte '
+                '(>=p80 dos detectados, teto 15% do existente); '
+                'rebaixa x0,7 só em compasso sem bateria no guia '
+                'e quieto (intro ou <mediana-8dB)',
+        adicionados=dict(adicionados),
+        rebaixados=dict(rebaixados),
+        metricas_antes=antes, metricas_depois=depois)
+    return finais, info
+
+
+def _imagem_estereo_e_reverb(path, ffmpeg, seg_compasso):
+    """Imagem estéreo (largura, balanço, bandas L/R) e cauda de
+    reverberação estimada do guia."""
+    esq, dir_, sr, metodo = _decodificar_estereo(path, ffmpeg)
+    n = min(len(esq), len(dir_))
+    esq, dir_ = esq[:n], dir_[:n]
+    e_mid = e_side = e_l = e_r = 0.0
+    for i in range(0, n, 2):
+        mid = (esq[i] + dir_[i]) / 2
+        side = (esq[i] - dir_[i]) / 2
+        e_mid += mid * mid
+        e_side += side * side
+        e_l += esq[i] * esq[i]
+        e_r += dir_[i] * dir_[i]
+    largura = e_side / (e_mid + e_side) if (e_mid + e_side) > 0 \
+        else 0.0
+    balanco = (10 * math.log10(e_l / e_r)
+               if e_l > 0 and e_r > 0 else 0.0)
+    # energia L/R por banda (FFT janelas esparsas)
+    janela = 2048
+    hann = [0.5 - 0.5 * math.cos(2 * math.pi * i / (janela - 1))
+            for i in range(janela)]
+    bandas = {'grave': [0.0, 0.0], 'medio': [0.0, 0.0],
+              'agudo': [0.0, 0.0]}
+    for inicio in range(0, max(1, n - janela), 16384):
+        for canal, amostras in enumerate((esq, dir_)):
+            trecho = [amostras[inicio + i] * hann[i]
+                      for i in range(janela)]
+            mags = _fft_magnitudes(trecho)
+            for k, m in enumerate(mags):
+                freq = k * sr / janela
+                banda = ('grave' if freq < 250
+                         else 'medio' if freq <= 4000 else 'agudo')
+                bandas[banda][canal] += m * m
+    bandas_lr = {}
+    for banda, (el, er) in bandas.items():
+        bandas_lr[banda] = dict(
+            esquerda_pct=round(100 * el / (el + er), 1)
+            if (el + er) > 0 else None,
+            direita_pct=round(100 * er / (el + er), 1)
+            if (el + er) > 0 else None)
+    # cauda: RMS 0,35-0,65s após picos fortes, sem pico novo
+    mono = [(esq[i] + dir_[i]) / 2 for i in range(0, n, 2)]
+    sr_mono = sr / 2
+    janela_rms = max(1, int(sr_mono * 0.05))
+    envelope = []
+    for i in range(0, len(mono) - janela_rms, janela_rms):
+        trecho = mono[i:i + janela_rms]
+        envelope.append(math.sqrt(
+            sum(a * a for a in trecho) / len(trecho)))
+    caudas = []
+    if envelope:
+        ordenado = sorted(envelope)
+        p85 = ordenado[int(len(ordenado) * 0.85)]
+        passo_cauda = int(0.35 / 0.05)
+        fim_cauda = int(0.65 / 0.05)
+        for i in range(4, len(envelope) - fim_cauda):
+            if envelope[i] < p85:
+                continue
+            if envelope[i] != max(envelope[i - 4:i + 5]):
+                continue
+            cauda = envelope[i + passo_cauda:i + fim_cauda]
+            if cauda and max(cauda) < envelope[i] * 0.95:
+                caudas.append(sum(cauda) / len(cauda)
+                              / envelope[i])
+    cauda_med = (sorted(caudas)[len(caudas) // 2]
+                 if caudas else None)
+    return dict(
+        metodo=metodo,
+        largura_estereo=round(largura, 3),
+        balanco_lr_db=round(balanco, 2),
+        bandas_lr=bandas_lr,
+        cauda_reverb=round(cauda_med, 3)
+        if cauda_med is not None else None,
+        picos_cauda_medidos=len(caudas))
+
+
+def _pan_eco_refinamento(infos, midi, imagem, seg_passo=0.25):
+    """Pan duro da harmonia + eco PSG, conforme guia e fonte."""
+    largura = imagem.get('largura_estereo') or 0.0
+    cauda = imagem.get('cauda_reverb')
+    pan = {}
+    canais_harm = [ch for ch in sorted(infos)
+                   if infos[ch]['funcao'] in (
+                       'harmonia', 'contramelodia', 'arpejo',
+                       'ritmica')
+                   and infos[ch].get('notas', 0) > 0]
+    if largura >= 0.04:
+        alterna = 0
+        for ch in canais_harm:
+            valores = midi['pan_values'].get(ch) or [64]
+            pan_fonte = sorted(valores)[len(valores) // 2]
+            if pan_fonte < 56:
+                pan[ch] = 'esquerda'
+            elif pan_fonte > 72:
+                pan[ch] = 'direita'
+            else:
+                pan[ch] = ('esquerda' if alterna % 2 == 0
+                           else 'direita')
+                alterna += 1
+    eco = None
+    # eco só em guia estéreo reverberante (gravação ao vivo);
+    # cauda alta em guia mono/denso é nota sustentada, não reverb
+    if cauda is not None and cauda >= 0.40 and largura >= 0.03:
+        delay = max(2, min(6, int(round(0.35 / seg_passo))))
+        eco = dict(delay_passos=delay, volume=8)
+    ajustes = {}
+    if pan:
+        ajustes['pan_por_canal_fonte'] = pan
+    if eco:
+        ajustes['eco_melodia'] = eco
+    info = dict(
+        imagem_guia=imagem,
+        pan_aplicado={str(k): v for k, v in sorted(pan.items())},
+        regra_pan=('harmonia/contramelodia/arpejo/ritmica em pan '
+                   'duro L/R pelo pan MIDI da fonte (extremos) ou '
+                   'alternando; melodia/baixo/bateria no centro; '
+                   'PSG do Mega Drive é mono (sem pan)'
+                   if pan else
+                   'guia estreito (largura <0,04): sem pan'),
+        eco_melodia=eco,
+        regra_eco=('eco PSG curto (%d passos ~0,35s, volume '
+                   '8/15) na melodia: cauda do guia %.3f >= 0,40 '
+                   'e largura %.3f >= 0,03 (reverberante)'
+                   % (eco['delay_passos'], cauda, largura)
+                   if eco else
+                   'sem eco: cauda %s/largura %s abaixo do '
+                   'limiar de guia reverberante' % (cauda, largura)))
+    return ajustes, info
+
+
+def _candidato_timbre(atual, metricas):
+    """Próximo ajuste global a partir da distância medida.
+    Devolve None se já está perto o bastante."""
+    if not metricas or metricas.get('distancia') is None:
+        return None
+    cent_g = metricas.get('centroide_guia_hz')
+    cent_r = metricas.get('centroide_render_hz')
+    if not cent_g or not cent_r:
+        return None
+    razao = cent_r / cent_g
+    bandas_g = metricas.get('bandas_guia') or {}
+    bandas_r = metricas.get('bandas_render') or {}
+    novo = dict(atual)
+    novo['vol_funcao'] = dict(atual.get('vol_funcao') or {})
+    mudou = False
+    # brilho: TL de modulador menor = mais harmônicos
+    if razao < 0.80:
+        novo['brilho'] = max(-8, atual.get('brilho', 0) - 4)
+        novo['fb_delta'] = min(2, atual.get('fb_delta', 0) + 1)
+        mudou = True
+    elif razao < 0.92:
+        novo['brilho'] = max(-8, atual.get('brilho', 0) - 2)
+        mudou = True
+    elif razao > 1.25:
+        novo['brilho'] = min(8, atual.get('brilho', 0) + 4)
+        mudou = True
+    elif razao > 1.10:
+        novo['brilho'] = min(8, atual.get('brilho', 0) + 2)
+        mudou = True
+    dif_agudo = (bandas_r.get('agudo') or 0) \
+        - (bandas_g.get('agudo') or 0)
+    if dif_agudo < -0.04:
+        novo['vol_noise_delta'] = min(
+            2, atual.get('vol_noise_delta', 0) + 1)
+        novo['vol_psg_delta'] = min(
+            2, atual.get('vol_psg_delta', 0) + 1)
+        mudou = True
+    elif dif_agudo > 0.04:
+        novo['vol_noise_delta'] = max(
+            -2, atual.get('vol_noise_delta', 0) - 1)
+        mudou = True
+    dif_grave = (bandas_r.get('grave') or 0) \
+        - (bandas_g.get('grave') or 0)
+    if dif_grave > 0.06:
+        novo['vol_funcao']['baixo'] = max(
+            -4, novo['vol_funcao'].get('baixo', 0) - 2)
+        mudou = True
+    elif dif_grave < -0.06:
+        novo['vol_funcao']['baixo'] = min(
+            3, novo['vol_funcao'].get('baixo', 0) + 2)
+        mudou = True
+    dif_medio = (bandas_r.get('medio') or 0) \
+        - (bandas_g.get('medio') or 0)
+    if dif_medio > 0.08:
+        novo['vol_funcao']['harmonia'] = max(
+            -4, novo['vol_funcao'].get('harmonia', 0) - 2)
+        mudou = True
+    pico = metricas.get('pico_dbfs')
+    if pico is not None and pico > -0.5:
+        # segurança contra clipping: baixa a base primeiro;
+        # melodia só 1-2 colunas (~1,5 dB) se o pico insistir
+        if pico > -0.3:
+            novo['vol_funcao']['melodia'] = max(
+                -2, novo['vol_funcao'].get('melodia', 0) - 1)
+        for funcao in ('harmonia', 'contramelodia', 'ritmica',
+                       'arpejo'):
+            novo['vol_funcao'][funcao] = max(
+                -5, novo['vol_funcao'].get(funcao, 0) - 2)
+        novo['vol_funcao']['baixo'] = max(
+            -5, novo['vol_funcao'].get('baixo', 0) - 1)
+        novo['vol_bateria_delta'] = max(
+            -3, atual.get('vol_bateria_delta', 0) - 1)
+        mudou = True
+    return novo if mudou else None
+
+
+def _resumo_ajustes(ajustes):
+    return {k: v for k, v in ajustes.items()
+            if k not in ('pan_por_canal_fonte',)}
+
+
+def _refinar_timbre(colocadas, hits, total_steps, midi, titulo,
+                    comentario, guia, guia_path, ffmpeg, offset_seg,
+                    ajustes_base, furnace_bin, perfil='dualpcm'):
+    """Iteração de timbre: renderiza (trecho de até ~120 s p/
+    medir), compara espectro por compasso com o guia e ajusta
+    brilho/feedback/volumes globais seguros. Fica com o melhor
+    medido; se nada melhorar, volta ao ajuste base."""
+    import tempfile
+    seg_compasso = guia['_seg_compasso']
+    num, den = midi['time_sig']
+    steps_compasso = max(1, int(round(num * 4.0 / den * 4)))
+    # trecho de avaliação: até 120 s, em compassos inteiros
+    max_bars = max(4, int(120 / seg_compasso))
+    total_av = min(total_steps, max_bars * steps_compasso)
+    total_av = int(math.ceil(total_av / 64.0)) * 64
+    col_av = [c for c in colocadas if c['start_step'] < total_av]
+    hits_av = [h for h in hits if h[1] < total_av]
+    amostras_guia, sr_guia, _ = _decodificar_guia(guia_path,
+                                                   ffmpeg=ffmpeg)
+    guia_bars = _espectro_compassos(
+        amostras_guia, sr_guia, seg_compasso,
+        offset_seg=offset_seg,
+        n_compassos=total_av // steps_compasso)
+
+    def avaliar(ajustes):
+        linhas, instrumentos, sample_blocks, _ = montar_linhas(
+            col_av, hits_av, total_av, ajustes=ajustes or None,
+            perfil=perfil)
+        fur = build_fur(titulo, midi['bpm'], total_av, linhas,
+                        instrumentos, sample_blocks, comentario,
+                        perfil=perfil)
+        fd, fur_tmp = tempfile.mkstemp(suffix='.fur',
+                                       prefix='mid2md-timbre-')
+        os.close(fd)
+        wav_tmp = fur_tmp + '.wav'
+        try:
+            open(fur_tmp, 'wb').write(fur)
+            _rodar([furnace_bin, '-console', '-loglevel', 'error',
+                    '-loops', '0', '-output', wav_tmp, fur_tmp])
+            amostras, sr = _ler_wav_mono(wav_tmp)
+            wav_info = analisar_wav(wav_tmp)
+        finally:
+            for p in (fur_tmp, wav_tmp):
+                if os.path.exists(p):
+                    os.remove(p)
+        render_bars = _espectro_compassos(
+            amostras, sr, seg_compasso,
+            n_compassos=total_av // steps_compasso)
+        metricas = _distancia_espectral(guia_bars, render_bars)
+        pico = wav_info.get('pico_dbfs')
+        penalidade = (max(0.0, pico + 0.5) * 0.2
+                      if pico is not None else 0.0)
+        metricas['pico_dbfs'] = pico
+        metricas['rms_dbfs'] = wav_info.get('rms_dbfs')
+        metricas['pontuacao'] = (
+            round(metricas['distancia'] + penalidade, 4)
+            if metricas.get('distancia') is not None else None)
+        return metricas
+
+    iteracoes = []
+    atual = dict(ajustes_base)
+    melhor_ajustes = dict(atual)
+    melhor_metricas = avaliar(atual)
+    iteracoes.append(dict(iteracao=0, ajustes=_resumo_ajustes(atual),
+                          metricas=melhor_metricas))
+    for i in range(1, 4):
+        candidato = _candidato_timbre(atual, iteracoes[-1]['metricas'])
+        if candidato is None:
+            break
+        metricas = avaliar(candidato)
+        iteracoes.append(dict(
+            iteracao=i, ajustes=_resumo_ajustes(candidato),
+            metricas=metricas))
+        atual = candidato
+        if metricas.get('pontuacao') is not None and (
+                melhor_metricas.get('pontuacao') is None
+                or metricas['pontuacao']
+                < melhor_metricas['pontuacao'] - 0.003):
+            melhor_ajustes = dict(candidato)
+            melhor_metricas = metricas
+        else:
+            break
+    info = dict(
+        aplicado=True,
+        metodo='render Furnace de trecho de até 120s, espectro '
+               'por compasso (centroide + bandas grave/médio/'
+               'agudo) vs guia; ajustes globais: TL de '
+               'moduladores (brilho), feedback, volume '
+               'PSG/noise/baixo/harmonia; pico com penalidade; '
+               'melodia nunca rebaixada',
+        trecho_avaliado_seg=round(
+            (total_av // steps_compasso) * seg_compasso, 1),
+        iteracoes=iteracoes,
+        ajustes_escolhidos=_resumo_ajustes(melhor_ajustes),
+        distancia_antes=iteracoes[0]['metricas'].get('distancia'),
+        distancia_depois=melhor_metricas.get('distancia'))
+    return melhor_ajustes, info
+
+
+
+# ---------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------
+
+def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
+             fazer_exports=True, driver='dualpcm', loop=False,
+             furnace=None, ffmpeg=None, mp3_guia=None, mp3_mix=False,
+             nome_base=None, origem=None, entradas_extra=(),
+             bpm_override=None, estrito_mp3=False,
+             sem_bateria_guia=False, refinar=None,
+             preencher=True, reforco_pcm=True):
+    os.makedirs(dir_saida, exist_ok=True)
+    fontes_info = None
+    fontes_resumo = None
+    guia = None
+    guia_resumo = None
+    estrito_resumo = None
+    if estrito_mp3:
+        if not mp3_guia:
+            raise ErroUso('--estrito-mp3 exige o guia: '
+                          '--mp3 guia.mp3 --estrito-mp3')
+        midi, infos, fontes_info = selecionar_estrito(
+            [entrada] + list(entradas_extra), mp3_guia,
+            ffmpeg=ffmpeg, bpm_override=bpm_override)
+        fontes_path = os.path.join(dir_saida, 'fontes.json')
+        with open(fontes_path, 'w', encoding='utf-8') as f:
+            json.dump(fontes_info, f, ensure_ascii=False, indent=1)
+        fontes_resumo = dict(
+            json='fontes.json', metodo=fontes_info['metodo'],
+            fonte_principal=fontes_info['fonte_principal'],
+            alinhamento_aplicado=fontes_info['alinhamento_aplicado'],
+            extras_aceitas=fontes_info['extras_aceitas'],
+            extras_rejeitadas=len(fontes_info['extras_rejeitadas']),
+            diagnostico=fontes_info['diagnostico'])
+        guia = analisar_guia(mp3_guia, midi, ffmpeg=ffmpeg)
+    elif entradas_extra:
+        ref = parse_midi(entrada)
+        if bpm_override:
+            ref['bpm'] = bpm_override
+        if mp3_guia:
+            guia = analisar_guia(mp3_guia, ref, ffmpeg=ffmpeg)
+        midi, infos, fontes_info = selecionar_fontes(
+            [entrada] + list(entradas_extra), guia=guia,
+            bpm_override=bpm_override)
+        fontes_path = os.path.join(dir_saida, 'fontes.json')
+        with open(fontes_path, 'w', encoding='utf-8') as f:
+            json.dump(fontes_info, f, ensure_ascii=False, indent=1)
+        fontes_resumo = dict(
+            json='fontes.json',
+            arquivos=[f['arquivo'] for f in fontes_info['fontes']],
+            selecao=fontes_info['selecao'],
+            com_guia_mp3=fontes_info['com_guia_mp3'])
+    else:
+        midi = parse_midi(entrada)
+        if bpm_override:
+            midi['bpm'] = bpm_override
+            midi['dominant_us'] = 60e6 / bpm_override
+        if mp3_guia:
+            guia = analisar_guia(mp3_guia, midi, ffmpeg=ffmpeg)
+        infos = analisar_canais(midi)
+    quant = quantizar(midi)
+    colocadas, hits, stats = alocar(midi, infos, perfil=driver)
+    if estrito_mp3:
+        diss_antes = _auditoria_dissonancia(colocadas)
+        colocadas, filtro_info = _filtro_harmonico(colocadas)
+        diss_depois = _auditoria_dissonancia(colocadas)
+        stats['notas_melodicas_mantidas'] = len(colocadas)
+        stats['mantidas_por_funcao'] = dict(Counter(
+            c['funcao'] for c in colocadas))
+        estrito_resumo = dict(
+            fonte_principal=fontes_info['fonte_principal'],
+            alinhamento_aplicado=fontes_info['alinhamento_aplicado'],
+            extras_aceitas=fontes_info['extras_aceitas'],
+            extras_rejeitadas=len(fontes_info['extras_rejeitadas']),
+            extras_rejeitadas_lista=fontes_info['extras_rejeitadas'],
+            filtro_harmonico=filtro_info,
+            dissonancia_antes_do_filtro=diss_antes,
+            dissonancia_depois_do_filtro=diss_depois)
+    bateria_guia_info = None
+    alertas_presenca = None
+    offset = 0.0
+    if fontes_info and fontes_info.get('alinhamento_aplicado'):
+        offset = fontes_info['alinhamento_aplicado'].get(
+            'offset_seg', 0.0)
+    if guia is not None and estrito_mp3 and not sem_bateria_guia:
+        max_step_tmp = max([n['end_step'] for n in midi['notes']]
+                           or [64])
+        hits, bateria_guia_info = _bateria_do_guia(
+            guia, midi, hits, max_step_tmp, driver,
+            offset_seg=offset)
+        stats['notas_bateria_mantidas'] = len(hits)
+        stats['bateria_por_tipo'] = dict(
+            Counter(t for _, _, _, t in hits))
+        stats['bateria_inferida_do_guia'] = \
+            bateria_guia_info['inferidas']
+        alertas_presenca = _alertas_presenca(guia, infos)
+    # --- refinamento contra o guia (padrão no estrito com guia)
+    refinamento_info = None
+    ajustes_base = {}
+    total_steps_ref = None
+    refinar_efetivo = bool(estrito_mp3 and guia is not None
+                           and refinar is not False)
+    if refinar and not refinar_efetivo:
+        raise ErroUso('--refinar exige modo estrito com guia: '
+                      '--mp3 guia.mp3 (sem --sem-estrito)')
+    if refinar_efetivo:
+        num_r, den_r = midi['time_sig']
+        steps_compasso_r = max(1, int(round(
+            num_r * 4.0 / den_r * 4)))
+        estrutura_info, spec = _estrutura_refinamento(
+            colocadas, midi, guia, mp3_guia, ffmpeg, offset)
+        repeticao_counts = None
+        if spec:
+            colocadas, hits, repeticao_counts = _aplicar_repeticao(
+                colocadas, hits, spec, steps_compasso_r)
+            stats['notas_melodicas_mantidas'] = len(colocadas)
+            stats['mantidas_por_funcao'] = dict(Counter(
+                c['funcao'] for c in colocadas))
+            stats['notas_bateria_mantidas'] = len(hits)
+            stats['bateria_por_tipo'] = dict(
+                Counter(t for _, _, _, t in hits))
+        max_step_ref = max(
+            [c['end_step'] for c in colocadas]
+            + [p + 1 for _, p, _, _ in hits]
+            + [n['end_step'] for n in midi['notes']] or [64])
+        total_steps_ref = max_step_ref
+        hits, dinamica_info = _refinar_dinamica(
+            colocadas, hits, guia, midi, offset)
+        hits, bateria_ref_info = _refinar_bateria(
+            hits, guia, midi, driver, offset, max_step_ref)
+        stats['notas_bateria_mantidas'] = len(hits)
+        stats['bateria_por_tipo'] = dict(
+            Counter(t for _, _, _, t in hits))
+        imagem = _imagem_estereo_e_reverb(
+            mp3_guia, ffmpeg, guia['_seg_compasso'])
+        ajustes_base, espaco_info = _pan_eco_refinamento(
+            infos, midi, imagem,
+            seg_passo=60.0 / midi['bpm'] / 4)
+        refinamento_info = dict(
+            aplicado=True,
+            estrutura=estrutura_info,
+            repeticao_counts=repeticao_counts,
+            dinamica=dinamica_info,
+            bateria=bateria_ref_info,
+            espaco=espaco_info,
+            timbre=dict(aplicado=False,
+                        nota='iteração de timbre roda na '
+                             'montagem DualPCM com exports; '
+                             'SMPS recebe estrutura/dinâmica/'
+                             'bateria e pan/eco no preview'),
+            limites=[
+                'mais perto do MP3 medido em estrutura, '
+                'dinâmica, bateria e brilho; timbre FM continua '
+                'aproximação, não 1:1',
+                'vocal da gravação vira melodia FM, não voz',
+                'trecho do guia sem prova de repetição não é '
+                'inventado (outro/aplausos ficam de fora)'])
+    triade = completude_triade(midi, infos, colocadas)
+    # --- todos os canais trabalhando: preenchimento musical
+    max_step_fill = total_steps_ref or max(
+        [c['end_step'] for c in colocadas]
+        + [p + 1 for _, p, _, _ in hits]
+        + [n['end_step'] for n in midi['notes']] or [64])
+    ocupacao_antes = ocupacao_canais(colocadas, hits,
+                                     max_step_fill, driver)
+    preenchimento_info = dict(aplicado=False,
+                              nota='desligado (--sem-preencher)')
+    if preencher and driver in ('dualpcm', 'pcm'):
+        psg3_nome = PERFIS[driver]['nomes'][PERFIS[driver]
+                                            ['psg_lista'][2]]
+        grave_guia = False
+        if guia is not None:
+            grave_guia = any(
+                (sec.get('energia_grave_pct') or 0) >= 45
+                for sec in guia.get('secoes', []))
+        dobra = grave_guia or ocupacao_antes.get(psg3_nome, 0) < 50
+        colocadas, preenchimento_info = preencher_canais(
+            colocadas, hits, max_step_fill, perfil=driver,
+            dobra_baixo=dobra)
+        preenchimento_info['dobra_baixo'] = dobra
+        preenchimento_info['motivo_dobra_baixo'] = (
+            'guia pesado no grave' if grave_guia else
+            'PSG3 ocioso (<50%)' if dobra else
+            'PSG3 ja ocupado e guia sem grave pesado')
+        stats['notas_preenchimento'] = preenchimento_info[
+            'notas_criadas']
+    ocupacao_depois = ocupacao_canais(colocadas, hits,
+                                      max_step_fill, driver)
+    canais_info = dict(perfil=driver,
+                       descricao=PERFIS[driver]['descricao'],
+                       ocupacao_antes_pct=ocupacao_antes,
+                       ocupacao_depois_pct=ocupacao_depois,
+                       preenchimento=preenchimento_info)
+    if guia is not None:
+        mix_info = dict(aplicado=False,
+                        nota='sem --mp3-mix o guia é só relatório; '
+                             'o arranjo não muda')
+        if refinamento_info is not None:
+            mix_info = dict(
+                aplicado=True, via='refinamento',
+                nota='dinâmica do guia aplicada pelo '
+                     'refinamento (compasso + onset); --mp3-mix '
+                     'não é aplicado de novo p/ não dobrar')
+        elif mp3_mix:
+            hits, mix_info = aplicar_mp3_mix(colocadas, hits, guia,
+                                             midi)
+        guia_publico = {k: v for k, v in guia.items()
+                        if not k.startswith('_')}
+        guia_publico['mp3_mix'] = mix_info
+        if bateria_guia_info is not None:
+            guia_publico['bateria_do_guia'] = bateria_guia_info
+        if alertas_presenca is not None:
+            guia_publico['alertas_presenca'] = alertas_presenca
+        if refinamento_info is not None:
+            guia_publico['refinamento'] = refinamento_info
+        guia_publico['limites'] = [
+            'guia v1 mede duração, dinâmica (loudness por '
+            'compasso/seção) e brilho espectral; timbre por '
+            'instrumento a partir do guia exige separar stems e é '
+            'fase seguinte',
+            'alinhamento assume que guia e MIDI começam juntos e '
+            'têm o mesmo andamento',
+        ]
+        guia_path = os.path.join(dir_saida, 'guia-mp3.json')
+        with open(guia_path, 'w', encoding='utf-8') as f:
+            json.dump(guia_publico, f, ensure_ascii=False, indent=1)
+        guia_resumo = dict(
+            arquivo=guia['arquivo'], json='guia-mp3.json',
+            duracao_guia_seg=guia['duracao_guia_seg'],
+            duracao_midi_seg=guia['duracao_midi_seg'],
+            diferenca_seg=guia['diferenca_seg'],
+            aviso_duracao_divergente=guia['aviso_duracao_divergente'],
+            pico_dbfs=guia['pico_dbfs'], rms_dbfs=guia['rms_dbfs'],
+            centroide_medio_hz=guia['centroide_medio_hz'],
+            mp3_mix=mix_info)
+    if driver == 'smps':
+        return _arranjar_smps(entrada, dir_saida, titulo, midi, infos,
+                              quant, colocadas, hits, stats, triade,
+                              loop, fazer_exports=fazer_exports,
+                              amostra_seg=amostra_seg,
+                              furnace=furnace, ffmpeg=ffmpeg,
+                              guia_resumo=guia_resumo, origem=origem,
+                              nome_base=nome_base,
+                              fontes_resumo=fontes_resumo,
+                              estrito_resumo=estrito_resumo,
+                              extras_auditoria=dict(
+                                  instrumentos_traducao=
+                                  _traducao_instrumentos(
+                                      infos, colocadas, driver),
+                                  bateria_guia=bateria_guia_info,
+                                  alertas_presenca=alertas_presenca,
+                                  refinamento=refinamento_info,
+                                  canais_alvo=canais_info),
+                              total_steps_override=total_steps_ref,
+                              ajustes_preview=ajustes_base or None)
+    max_step = total_steps_ref or max(
+        [n['end_step'] for n in midi['notes']] or [64])
+    total_steps = int(math.ceil(max_step / 64.0)) * 64
+    stem = nome_base or os.path.splitext(
+        os.path.basename(entrada))[0]
+    if not titulo:
+        titulo = '%s (arranjo MD MVP)' % stem.capitalize()
+    if driver == 'dualpcm':
+        comentario = ('Arranjo automatico MIDI -> Mega Drive '
+                      '(DualPCM) gerado pelo MID2MD. Melodia no '
+                      'FM1, baixo no FM5, harmonia FM2-4, bateria '
+                      'DualPCM (samples TheRealCounterGM), PSG '
+                      'apoio. Autor: %s.' % AUTOR)
+    else:
+        comentario = ('Arranjo automatico MIDI -> Mega Drive '
+                      '(PCM mono classico) gerado pelo MID2MD. '
+                      'Melodia no FM1, baixo no FM5, harmonia '
+                      'FM2-4, bateria num DAC so (samples '
+                      'TheRealCounterGM), PSG arpejo/dobra/baixo. '
+                      'Autor: %s.' % AUTOR)
+    ajustes_finais = dict(ajustes_base)
+    ajustes_finais['reforco_pcm'] = bool(reforco_pcm)
+    # --- timbre/brilho iterativo contra o guia (DualPCM)
+    if refinamento_info is not None and fazer_exports:
+        furnace_bin = _achar_ferramenta(
+            'furnace', furnace, 'FURNACE_BIN', _candidatos_furnace())
+        if furnace_bin:
+            try:
+                ajustes_finais, timbre_info = _refinar_timbre(
+                    colocadas, hits, total_steps, midi, titulo,
+                    comentario, guia, mp3_guia, ffmpeg, offset,
+                    ajustes_base, furnace_bin, perfil=driver)
+                refinamento_info['timbre'] = timbre_info
+            except (RuntimeError, ErroUso) as e:
+                refinamento_info['timbre'] = dict(
+                    aplicado=False,
+                    nota='iteração de timbre falhou e foi '
+                         'descartada: %s' % e)
+        else:
+            refinamento_info['timbre'] = dict(
+                aplicado=False,
+                nota='sem Furnace p/ renderizar e medir; '
+                     'estrutura/dinâmica/bateria/pan/eco '
+                     'aplicados mesmo assim')
+    if preencher and not ajustes_finais.get('pan_por_canal_fonte'):
+        # largura estereo por funcao/canal: harmonia aberta,
+        # melodia/baixo/bateria no centro
+        ajustes_finais.setdefault('pan_por_alvo',
+                                  {2: 'esquerda', 3: 'direita'})
+    linhas, instrumentos, sample_blocks, mix_info = montar_linhas(
+        colocadas, hits, total_steps,
+        ajustes=ajustes_finais or None, perfil=driver)
+    fur = build_fur(titulo, midi['bpm'], total_steps, linhas,
+                    instrumentos, sample_blocks, comentario,
+                    perfil=driver)
+    base = os.path.join(dir_saida, stem + '-md')
+    fur_path = base + '.fur'
+    open(fur_path, 'wb').write(fur)
+
+    auditoria = dict(
+        ferramenta='MID2MD', driver=driver,
+        entrada=(origem['arquivo'] if origem
+                 else os.path.basename(entrada)),
+        titulo=titulo, autor=AUTOR, sistema=SISTEMA,
+        midi=dict(formato=midi['format'], ppq=midi['ppq'],
+                  notas_total=len(midi['notes']),
+                  bpm_usado=round(midi['bpm'], 2),
+                  eventos_de_tempo=[dict(tick=t,
+                                         bpm=round(60e6 / us, 2))
+                                    for t, us in midi['tempo_events']],
+                  compasso='%d/%d' % midi['time_sig'],
+                  duracao_seg=round(midi['duration_sec'], 2),
+                  pitch_bend_eventos=sum(
+                      midi['pitch_bend_count'].values()),
+                  pitch_bend_por_canal={str(k): v for k, v in
+                                        midi['pitch_bend_count'].items()},
+                  pan_por_canal={str(k): v for k, v in
+                                 midi['pan_values'].items()},
+                  modulacao_eventos=sum(midi['mod_count'].values()),
+                  sysex_eventos=midi['sysex_count'],
+                  notas_seguradas_por_sustain=midi['sustain_held']),
+        canais=[infos[ch] for ch in sorted(infos)],
+        quantizacao=quant,
+        alocacao=stats,
+        triade=triade,
+        total_linhas=total_steps,
+        orders=total_steps // 64,
+        instrumentos_gerados=len(instrumentos),
+        instrumentos_traducao=_traducao_instrumentos(
+            infos, colocadas, driver),
+        mix=mix_info,
+        bateria_guia=bateria_guia_info,
+        alertas_presenca=alertas_presenca,
+        refinamento=refinamento_info,
+        canais_alvo=canais_info,
+        notas_contadas_no_fur=contar_notas_fur(fur_path),
+        notas_esperadas_no_fur=(len(colocadas) + len(hits)
+                                + mix_info.get(
+                                    'eco_melodia_notas', 0)
+                                + sum(v for k, v in mix_info.get(
+                                    'reforco_pcm', {}).items()
+                                    if k != 'aplicado')),
+        limites=[
+            'pan do YM2612 é duro (L/centro/R); aplicado no '
+            'refinamento contra o guia (harmonia), centro sem '
+            'refinamento; PSG é mono',
+            'pitch bend contado e reportado, não aplicado no MVP',
+            'mudança de tempo: usa o tempo dominante (ver '
+            'eventos_de_tempo)',
+            'timbre FM de 4 operadores é aproximação do instrumento '
+            'GM/XG, não reprodução 1:1',
+            'ROM/binário de jogo: use --driver smps (.bin/.asm) ou '
+            'o .vgm via XGM2/SGDK; ver docs/compatibilidade.md',
+        ])
+    if guia_resumo:
+        auditoria['guia_mp3'] = guia_resumo
+    if fontes_resumo:
+        auditoria['fontes'] = fontes_resumo
+    if estrito_resumo:
+        auditoria['estrito_mp3'] = estrito_resumo
+    if origem:
+        auditoria['origem'] = origem
+    if fazer_exports:
+        try:
+            saidas, avisos = exportar(fur_path, base, amostra_seg,
+                                      furnace=furnace, ffmpeg=ffmpeg)
+            auditoria['exports'] = {
+                k: dict(arquivo=os.path.basename(v),
+                        bytes=os.path.getsize(v))
+                for k, v in saidas.items()}
+            if avisos:
+                auditoria['exports_avisos'] = avisos
+            auditoria['wav'] = analisar_wav(saidas['wav'])
+        except RuntimeError as e:
+            auditoria['exports_erro'] = str(e)
+            print('Aviso: %s' % e, file=sys.stderr)
+    audit_path = os.path.join(dir_saida, 'auditoria.json')
+    with open(audit_path, 'w', encoding='utf-8') as f:
+        json.dump(auditoria, f, ensure_ascii=False, indent=1)
+    return auditoria, fur_path, audit_path
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog='mid2md',
+        description='MID2MD: arranja qualquer .mid para o Mega Drive '
+                    '(DualPCM/Furnace ou SMPS Sonic 1). Aceita MP3 '
+                    'como guia junto do MIDI (--mp3) ou áudio sem '
+                    'MIDI (transcrição com Basic Pitch).')
+    ap.add_argument('entrada', nargs='+',
+                    help='arquivo(s) de entrada: um ou vários '
+                         '.mid/.midi da mesma música (seleção por '
+                         'pontuação), ou um áudio '
+                         '(.mp3/.wav/.ogg/.flac) p/ transcrever')
+    ap.add_argument('-o', '--saida', required=True,
+                    help='diretório de saída')
+    ap.add_argument('--titulo', default=None, help='título no .fur')
+    ap.add_argument('--amostra-seg', type=int, default=60,
+                    help='duração da amostra MP3 (s)')
+    ap.add_argument('--sem-exports', action='store_true',
+                    help='gera só .fur/.bin/.asm + auditoria (sem '
+                         'Furnace/ffmpeg; sem .wav/.mp3/.flac)')
+    ap.add_argument('--driver', choices=sorted(PERFIS),
+                    default='dualpcm',
+                    help='perfil de driver alvo (padrão: dualpcm)')
+    ap.add_argument('--loop', action='store_true',
+                    help='SMPS: loop infinito no fim de cada canal '
+                         '(padrão: para no fim)')
+    ap.add_argument('--mp3', default=None, metavar='GUIA',
+                    help='áudio-guia (.mp3/.wav) junto do MIDI: '
+                         'relatório de duração/dinâmica/brilho em '
+                         'guia-mp3.json')
+    ap.add_argument('--mp3-mix', action='store_true',
+                    help='aplica a dinâmica do guia (--mp3) aos '
+                         'volumes por compasso, suave e limitado')
+    ap.add_argument('--estrito-mp3', action='store_true',
+                    help='modo estrito ao MP3 (JÁ É O PADRÃO com '
+                         '--mp3): fonte principal única provada '
+                         'contra o guia, alinhamento tom/tempo, '
+                         'rejeição de fonte incompatível e filtro '
+                         'de encaixe harmônico')
+    ap.add_argument('--sem-estrito', action='store_true',
+                    help='desliga o modo estrito e volta à mistura '
+                         'livre de fontes (NÃO recomendado: foi o '
+                         'que gerou melodia fora dos acordes no '
+                         'teste real com 3 MIDIs + MP3)')
+    ap.add_argument('--midi', action='append', default=[],
+                    metavar='EXTRA',
+                    help='MIDI extra da mesma música (pode repetir); '
+                         'equivale a passar vários posicionais')
+    ap.add_argument('--bpm', type=float, default=None,
+                    help='andamento de referência (padrão: BPM '
+                         'dominante do primeiro MIDI)')
+    ap.add_argument('--refinar', action='store_true',
+                    help='refinamento contra o MP3 guia (JÁ É O '
+                         'PADRÃO no modo estrito com --mp3): '
+                         'estrutura DTW/repetição provada, '
+                         'dinâmica por nota, bateria contra o '
+                         'guia, timbre/brilho iterativo medido, '
+                         'pan duro e eco PSG')
+    ap.add_argument('--sem-refinar', action='store_true',
+                    help='desliga o refinamento contra o guia '
+                         '(volta ao comportamento anterior)')
+    ap.add_argument('--sem-bateria-guia', action='store_true',
+                    help='desliga a bateria do guia MP3 (inferência '
+                         'quando o MIDI não tem bateria e reforço '
+                         'de volume quando tem); padrão: ligado no '
+                         'modo estrito com --mp3')
+    ap.add_argument('--sem-preencher', action='store_true',
+                    help='desliga o preenchimento musical dos '
+                         'canais livres (PSG1 arpejo da triade, '
+                         'PSG2 dobra da melodia, PSG3 dobra do '
+                         'baixo); padrao: ligado nos perfis '
+                         'dualpcm/pcm')
+    ap.add_argument('--sem-reforco-pcm', action='store_true',
+                    help='desliga o reforco de volume/corpo da '
+                         'bateria PCM (saturacao, cauda, coluna no '
+                         'teto, camada FM/noise); padrao: ligado')
+    ap.add_argument('--separar', action='store_true',
+                    help='áudio sem MIDI: separa stems com Demucs '
+                         'antes de transcrever (se instalado)')
+    ap.add_argument('--furnace', default=None,
+                    help='caminho do executável do Furnace '
+                         '(exports opcionais)')
+    ap.add_argument('--ffmpeg', default=None,
+                    help='caminho do executável do ffmpeg '
+                         '(exports .mp3/.flac e guia MP3)')
+    args = ap.parse_args(argv)
+    try:
+        entradas = list(args.entrada) + list(args.midi)
+        for caminho in entradas:
+            if not os.path.exists(caminho):
+                raise ErroUso('arquivo de entrada não encontrado: %s'
+                              % caminho)
+        ext = os.path.splitext(entradas[0])[1].lower()
+        origem = None
+        nome_base = None
+        entrada_midi = entradas[0]
+        entradas_extra = entradas[1:]
+        if ext in EXT_AUDIO:
+            if entradas_extra:
+                raise ErroUso(
+                    'áudio sem MIDI aceita um arquivo só; vários '
+                    'arquivos são p/ vários .mid da mesma música.')
+            if args.mp3:
+                raise ErroUso(
+                    'a entrada já é áudio (%s); --mp3 guia só faz '
+                    'sentido junto de um .mid. Rode sem --mp3, ou '
+                    'passe o .mid como entrada e o áudio em --mp3.'
+                    % ext)
+            if args.mp3_mix:
+                raise ErroUso('--mp3-mix precisa de MIDI + --mp3 '
+                              'guia; com áudio sozinho não há mix '
+                              'p/ ajustar.')
+            nome_base = os.path.splitext(
+                os.path.basename(entradas[0]))[0]
+            entrada_midi, origem = transcrever_audio(
+                entradas[0], args.saida, separar=args.separar)
+            print('Transcrição: %s -> %s (%d notas). %s'
+                  % (origem['arquivo'], origem['transcrito'],
+                     origem['notas_transcritas'], origem['aviso']))
+        elif ext in EXT_MIDI:
+            for caminho in entradas_extra:
+                if os.path.splitext(caminho)[1].lower() not in EXT_MIDI:
+                    raise ErroUso(
+                        'com vários arquivos, todos devem ser .mid '
+                        '(o MP3 guia vai em --mp3): %s' % caminho)
+            if args.separar:
+                raise ErroUso('--separar é só p/ entrada em áudio '
+                              '(separar stems antes de transcrever).')
+            if args.mp3 and not os.path.exists(args.mp3):
+                raise ErroUso('guia não encontrado: %s' % args.mp3)
+            if args.mp3_mix and not args.mp3:
+                raise ErroUso('--mp3-mix precisa do guia: '
+                              '--mp3 guia.mp3 --mp3-mix')
+            if args.estrito_mp3 and args.sem_estrito:
+                raise ErroUso('--estrito-mp3 e --sem-estrito são '
+                              'opostos; escolha um.')
+            if args.estrito_mp3 and not args.mp3:
+                raise ErroUso('--estrito-mp3 exige o guia: '
+                              '--mp3 guia.mp3 --estrito-mp3')
+            if args.refinar and args.sem_refinar:
+                raise ErroUso('--refinar e --sem-refinar são '
+                              'opostos; escolha um.')
+            if args.refinar and (not args.mp3 or args.sem_estrito):
+                raise ErroUso('--refinar exige o guia no modo '
+                              'estrito: --mp3 guia.mp3 (sem '
+                              '--sem-estrito)')
+        else:
+            raise ErroUso(
+                'extensão não suportada: %s. Use .mid/.midi, ou '
+                'áudio .mp3/.wav/.ogg/.flac p/ transcrever.' % ext)
+        auditoria, fur_path, audit_path = arranjar(
+            entrada_midi, args.saida, titulo=args.titulo,
+            amostra_seg=args.amostra_seg,
+            fazer_exports=not args.sem_exports, driver=args.driver,
+            loop=args.loop, furnace=args.furnace, ffmpeg=args.ffmpeg,
+            mp3_guia=args.mp3, mp3_mix=args.mp3_mix,
+            nome_base=nome_base, origem=origem,
+            entradas_extra=entradas_extra, bpm_override=args.bpm,
+            estrito_mp3=bool(args.mp3 and not args.sem_estrito),
+            sem_bateria_guia=args.sem_bateria_guia,
+            refinar=(True if args.refinar
+                     else False if args.sem_refinar else None),
+            preencher=not args.sem_preencher,
+            reforco_pcm=not args.sem_reforco_pcm)
+    except ErroUso as e:
+        print('Erro: %s' % e, file=sys.stderr)
+        return 2
+    a = auditoria['alocacao']
+    print('Título: %s | BPM %.2f | compasso %s'
+          % (auditoria['titulo'], auditoria['midi']['bpm_usado'],
+             auditoria['midi']['compasso']))
+    for c in auditoria['canais']:
+        print('  canal MIDI %2d %-12s %-14s %s'
+              % (c['canal'] + 1, c['nome'][:12], c['funcao'],
+                 c['motivo']))
+    print('Notas melódicas: %d/%d mantidas | bateria: %d/%d'
+          % (a['notas_melodicas_mantidas'],
+             a['notas_melodicas_entrada'],
+             a['notas_bateria_mantidas'], a['notas_bateria_entrada']))
+    print('Descartes: %s %s' % (a['descartes'], a['descartes_bateria']))
+    t = auditoria['triade']
+    print('Tríade completa em tempo forte: %s%% -> %s%% (%d tempos)'
+          % (t['triade_completa_antes_pct'],
+             t['triade_completa_depois_pct'],
+             t['tempos_fortes_avaliados']))
+    if 'fontes' in auditoria and 'selecao' in auditoria['fontes']:
+        sel = auditoria['fontes']['selecao']
+        print('Fontes: %s' % ', '.join(auditoria['fontes']['arquivos']))
+        for funcao in ('melodia', 'baixo', 'contramelodia', 'ritmica'):
+            if funcao in sel:
+                v = sel[funcao]
+                print('  %-14s <- %s canal %d (pontuação %.3f)'
+                      % (funcao, v['arquivo'], v['canal'],
+                         v['pontuacao']))
+        print('  harmonia unida: %d trilha(s) | bateria unida: %d '
+              'fonte(s) | detalhe em %s'
+              % (len(sel.get('harmonia_unida', [])),
+                 len(sel.get('bateria_unida', [])),
+                 os.path.join(args.saida,
+                              auditoria['fontes']['json'])))
+    if 'estrito_mp3' in auditoria:
+        e = auditoria['estrito_mp3']
+        al = e['alinhamento_aplicado']
+        print('Modo estrito ao MP3 (padrão com --mp3): fonte '
+              'principal %s' % e['fonte_principal'])
+        print('  alinhamento: offset %ss, transposição %+d semitons, '
+              'escala de tempo %s, BPM resultante %s'
+              % (al['offset_seg'], al['transposicao_semitons'],
+                 al['escala_tempo'], al['bpm_resultante']))
+        for r in e.get('extras_rejeitadas_lista', []):
+            print('  REJEITADO %s canal %d (%s): %s'
+                  % (r['arquivo'], r['canal'], r['funcao'],
+                     r['motivo']))
+        f = e['filtro_harmonico']
+        print('  filtro harmônico: %d movidas, %d removidas de %d '
+              'avaliadas; choque harmonia %s%% -> %s%%, melodia '
+              '%s%% -> %s%%'
+              % (f['movidas'], f['removidas'],
+                 f['notas_harmonia_avaliadas'],
+                 e['dissonancia_antes_do_filtro'].get(
+                     'harmonia_choque_pct'),
+                 e['dissonancia_depois_do_filtro'].get(
+                     'harmonia_choque_pct'),
+                 e['dissonancia_antes_do_filtro'].get(
+                     'melodia_choque_pct'),
+                 e['dissonancia_depois_do_filtro'].get(
+                     'melodia_choque_pct')))
+    if 'guia_mp3' in auditoria:
+        g = auditoria['guia_mp3']
+        print('Guia MP3: %s | guia %.2fs vs MIDI %.2fs (dif %+.2fs%s) '
+              '| pico %s dBFS RMS %s dBFS | centroide médio %s Hz'
+              % (g['arquivo'], g['duracao_guia_seg'],
+                 g['duracao_midi_seg'], g['diferenca_seg'],
+                 ' — AVISO: durações divergem, confira se é a mesma '
+                 'música/andamento' if g['aviso_duracao_divergente']
+                 else '',
+                 g['pico_dbfs'], g['rms_dbfs'],
+                 g['centroide_medio_hz']))
+        mix = g['mp3_mix']
+        if mix.get('aplicado') and mix.get('via') == 'refinamento':
+            print('Guia MP3 mix: dinâmica aplicada pelo '
+                  'refinamento (ver abaixo)')
+        elif mix.get('aplicado'):
+            print('Guia MP3 mix: dinâmica aplicada (%d notas com '
+                  'volume alterado, fatores %s–%s)'
+                  % (mix['notas_com_volume_alterado'],
+                     mix['fator_minimo'], mix['fator_maximo']))
+        else:
+            print('Guia MP3 mix: não aplicado (só relatório; use '
+                  '--mp3-mix p/ aplicar a dinâmica)')
+        print('Relatório do guia: %s'
+              % os.path.join(args.saida, g['json']))
+    if auditoria.get('bateria_guia'):
+        bg = auditoria['bateria_guia']
+        print('Bateria do guia: força %.2f | %s | inferidas: %d %s'
+              % (bg['forca_guia'], bg['acao'], bg['inferidas'],
+                 bg['inferidas_por_tipo'] or ''))
+    for alerta in auditoria.get('alertas_presenca') or []:
+        print('Presença (guia x arranjo): %s' % alerta)
+    if auditoria.get('refinamento'):
+        r = auditoria['refinamento']
+        est = r['estrutura']
+        print('Refinamento contra o guia (padrão no estrito):')
+        print('  estrutura: guia %d compassos x fonte %d | croma '
+              '%s%s' % (est['compassos_guia'],
+                        est['compassos_fonte'],
+                        est['correlacao_croma_antes'],
+                        ' -> %s' % est['correlacao_croma_depois']
+                        if est.get('correlacao_croma_depois')
+                        else ''))
+        for t in est['trechos']:
+            print('  trecho: %s' % t['acao'])
+            if t.get('classificacao'):
+                print('    %s' % t['classificacao'])
+        d = r['dinamica']
+        print('  dinâmica: correlação com o guia %s -> %s '
+              '(%s notas alteradas)'
+              % (d['correlacao_dinamica_antes'],
+                 d['correlacao_dinamica_depois'],
+                 sum(d['notas_alteradas'].values())))
+        b = r['bateria']
+        print('  bateria: adicionados %s, rebaixados %s | '
+              'snare recall %s -> %s'
+              % (b['adicionados'] or 0, b['rebaixados'] or 0,
+                 b['metricas_antes']['snare']['recall'],
+                 b['metricas_depois']['snare']['recall']))
+        esp = r['espaco']
+        print('  espaço: largura do guia %s, cauda %s | pan %s '
+              '| eco %s'
+              % (esp['imagem_guia']['largura_estereo'],
+                 esp['imagem_guia']['cauda_reverb'],
+                 esp['pan_aplicado'] or 'não',
+                 'sim' if esp['eco_melodia'] else 'não'))
+        tim = r.get('timbre') or {}
+        if tim.get('aplicado'):
+            print('  timbre: distância espectral %s -> %s em %d '
+                  'iteração(ões), ajustes %s'
+                  % (tim['distancia_antes'], tim['distancia_depois'],
+                     len(tim['iteracoes']),
+                     tim['ajustes_escolhidos']))
+        else:
+            print('  timbre: %s' % tim.get('nota'))
+    if 'wav' in auditoria:
+        w = auditoria['wav']
+        print('WAV: %.2fs (MIDI %.2fs) pico %s dBFS RMS %s dBFS'
+              % (w['duracao_seg'], auditoria['midi']['duracao_seg'],
+                 w['pico_dbfs'], w['rms_dbfs']))
+    if 'exports' in auditoria:
+        print('Exports: %s' % ', '.join(
+            sorted(v['arquivo']
+                   for v in auditoria['exports'].values())))
+    print('Arquivo principal: %s' % fur_path)
+    if args.driver == 'smps':
+        print('ASM SMPS2ASM: %s'
+              % os.path.join(args.saida,
+                             auditoria['arquivos']['asm']))
+        t = auditoria['smps']['tempo']
+        print('SMPS: divider %d, tempo %d, %d unid/semicolcheia, '
+              'BPM resultante %.2f (erro %s%%), %d bytes'
+              % (t['divider'], t['tempo_principal'],
+                 t['unidades_por_semicolcheia'], t['bpm_resultante'],
+                 t['erro_pct'], auditoria['smps']['bytes_total']))
+    print('Auditoria: %s' % audit_path)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

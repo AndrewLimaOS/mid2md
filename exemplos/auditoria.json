@@ -1,0 +1,399 @@
+{
+ "ferramenta": "MID2MD",
+ "driver": "dualpcm",
+ "entrada": "vidro-e-sol.mid",
+ "titulo": "Vidro e Sol (exemplo MID2MD)",
+ "autor": "Andrew Lima",
+ "sistema": "Sega Genesis/Mega Drive (DualPCM)",
+ "midi": {
+  "formato": 1,
+  "ppq": 480,
+  "notas_total": 159,
+  "bpm_usado": 132.0,
+  "eventos_de_tempo": [
+   {
+    "tick": 0,
+    "bpm": 132.0
+   }
+  ],
+  "compasso": "4/4",
+  "duracao_seg": 14.5,
+  "pitch_bend_eventos": 0,
+  "pitch_bend_por_canal": {},
+  "pan_por_canal": {},
+  "modulacao_eventos": 0,
+  "sysex_eventos": 0,
+  "notas_seguradas_por_sustain": 0
+ },
+ "canais": [
+  {
+   "canal": 0,
+   "nome": "",
+   "notas": 31,
+   "programas": [
+    0,
+    80
+   ],
+   "programa_dominante": 80,
+   "familia": "lead",
+   "pitch_medio": 76.2,
+   "pitch_min": 71,
+   "pitch_max": 84,
+   "velocity_media": 105.0,
+   "duracao_media_beats": 0.45,
+   "densidade_notas_por_beat": 0.97,
+   "polifonia_media": 1.0,
+   "polifonia_pico": 1,
+   "notabilidade": 0.851,
+   "score_baixo": 0.1,
+   "bateria": false,
+   "dicas": [],
+   "funcao": "melodia",
+   "motivo": "maior notabilidade 0.85 (pitch médio 76, velocity 105, família lead)"
+  },
+  {
+   "canal": 1,
+   "nome": "",
+   "notas": 24,
+   "programas": [
+    0
+   ],
+   "programa_dominante": 0,
+   "familia": "piano",
+   "pitch_medio": 62.1,
+   "pitch_min": 57,
+   "pitch_max": 67,
+   "velocity_media": 80.0,
+   "duracao_media_beats": 3.9,
+   "densidade_notas_por_beat": 0.75,
+   "polifonia_media": 2.0,
+   "polifonia_pico": 3,
+   "notabilidade": 0.48,
+   "score_baixo": 0.05,
+   "bateria": false,
+   "dicas": [],
+   "funcao": "harmonia",
+   "motivo": "polifonia média 2.0, família piano"
+  },
+  {
+   "canal": 2,
+   "nome": "",
+   "notas": 32,
+   "programas": [
+    0,
+    33
+   ],
+   "programa_dominante": 33,
+   "familia": "baixo_eletrico",
+   "pitch_medio": 47.5,
+   "pitch_min": 41,
+   "pitch_max": 60,
+   "velocity_media": 110.0,
+   "duracao_media_beats": 0.9,
+   "densidade_notas_por_beat": 1.0,
+   "polifonia_media": 1.0,
+   "polifonia_pico": 1,
+   "notabilidade": 0.431,
+   "score_baixo": 0.785,
+   "bateria": false,
+   "dicas": [],
+   "funcao": "baixo",
+   "motivo": "score_baixo 0.79 (família baixo_eletrico, pitch médio 48)"
+  },
+  {
+   "canal": 9,
+   "nome": "",
+   "notas": 72,
+   "programas": [
+    0
+   ],
+   "programa_dominante": 0,
+   "familia": "piano",
+   "pitch_medio": 40.6,
+   "pitch_min": 36,
+   "pitch_max": 49,
+   "velocity_media": 96.7,
+   "duracao_media_beats": 0.19,
+   "densidade_notas_por_beat": 2.26,
+   "polifonia_media": 1.22,
+   "polifonia_pico": 2,
+   "notabilidade": 0.553,
+   "score_baixo": 0.328,
+   "bateria": true,
+   "dicas": [],
+   "funcao": "bateria",
+   "motivo": "canal 10/banco de bateria/nome"
+  }
+ ],
+ "quantizacao": {
+  "grade": "semicolcheia (4 linhas/beat)",
+  "notas_fora_da_grade": 0,
+  "erro_max_ms": 0.0,
+  "erro_medio_ms": 0.0
+ },
+ "alocacao": {
+  "perfil": "dualpcm",
+  "notas_melodicas_entrada": 87,
+  "notas_melodicas_mantidas": 87,
+  "notas_bateria_entrada": 72,
+  "notas_bateria_mantidas": 72,
+  "descartes": {},
+  "descartes_bateria": {},
+  "bateria_sem_mapeamento": {},
+  "notas_truncadas_por_stealing": 0,
+  "transposicoes_oitava_psg": 0,
+  "por_canal_alvo": {
+   "FM1 melodia": 31,
+   "FM5 baixo": 32,
+   "FM2 contramelodia/harmonia": 8,
+   "FM3 harmonia": 8,
+   "FM4 harmonia/ritmica": 8
+  },
+  "mantidas_por_funcao": {
+   "melodia": 31,
+   "baixo": 32,
+   "harmonia": 24
+  },
+  "bateria_por_tipo": {
+   "kick": 16,
+   "crash": 8,
+   "snare": 16,
+   "hat_fechado": 32
+  },
+  "bateria_fallbacks": {},
+  "bateria_traducao": [
+   {
+    "nota_gm": 36,
+    "nome": "Bumbo",
+    "tipo": "kick",
+    "notas": 16
+   },
+   {
+    "nota_gm": 38,
+    "nome": "Caixa acústica",
+    "tipo": "snare",
+    "notas": 16
+   },
+   {
+    "nota_gm": 42,
+    "nome": "Chimbal fechado",
+    "tipo": "hat_fechado",
+    "notas": 32
+   },
+   {
+    "nota_gm": 49,
+    "nome": "Prato crash 1",
+    "tipo": "crash",
+    "notas": 8
+   }
+  ],
+  "notas_preenchimento": 160
+ },
+ "triade": {
+  "tempos_fortes_avaliados": 32,
+  "triade_completa_antes_pct": 100.0,
+  "triade_completa_depois_pct": 100.0
+ },
+ "total_linhas": 128,
+ "orders": 2,
+ "instrumentos_gerados": 11,
+ "instrumentos_traducao": [
+  {
+   "canal_midi": 1,
+   "nome_canal": "",
+   "programa_gm": 0,
+   "instrumento": "Piano acústico",
+   "familia": "piano",
+   "patch": "FM piano",
+   "funcao": "melodia",
+   "notas_entrada": 31,
+   "notas_mantidas": 1,
+   "canais_destino": [
+    "FM1 melodia"
+   ]
+  },
+  {
+   "canal_midi": 1,
+   "nome_canal": "",
+   "programa_gm": 80,
+   "instrumento": "Lead square",
+   "familia": "lead",
+   "patch": "FM lead",
+   "funcao": "melodia",
+   "notas_entrada": 31,
+   "notas_mantidas": 30,
+   "canais_destino": [
+    "FM1 melodia"
+   ]
+  },
+  {
+   "canal_midi": 2,
+   "nome_canal": "",
+   "programa_gm": 0,
+   "instrumento": "Piano acústico",
+   "familia": "piano",
+   "patch": "FM piano",
+   "funcao": "harmonia",
+   "notas_entrada": 24,
+   "notas_mantidas": 24,
+   "canais_destino": [
+    "FM2 contramelodia/harmonia",
+    "FM3 harmonia",
+    "FM4 harmonia/ritmica"
+   ]
+  },
+  {
+   "canal_midi": 3,
+   "nome_canal": "",
+   "programa_gm": 0,
+   "instrumento": "Piano acústico",
+   "familia": "piano",
+   "patch": "FM piano",
+   "funcao": "baixo",
+   "notas_entrada": 32,
+   "notas_mantidas": 1,
+   "canais_destino": [
+    "FM5 baixo"
+   ]
+  },
+  {
+   "canal_midi": 3,
+   "nome_canal": "",
+   "programa_gm": 33,
+   "instrumento": "Baixo elétrico (dedo)",
+   "familia": "baixo_eletrico",
+   "patch": "FM baixo_eletrico",
+   "funcao": "baixo",
+   "notas_entrada": 32,
+   "notas_mantidas": 31,
+   "canais_destino": [
+    "FM5 baixo"
+   ]
+  },
+  {
+   "canal_midi": 10,
+   "nome_canal": "",
+   "programa_gm": null,
+   "instrumento": "Bateria/percussão GM",
+   "familia": "bateria",
+   "patch": "PCM1 kick + PCM2 snare/tom/crash + noise hat/ride + PSG perc (ver bateria_traducao)",
+   "funcao": "bateria",
+   "notas_entrada": 72,
+   "notas_mantidas": null,
+   "canais_destino": [
+    "PCM1 kick",
+    "PCM2 snare/tom",
+    "Noise hi-hat"
+   ]
+  }
+ ],
+ "mix": {
+  "harmonia_volume_reduzido_registro": 32,
+  "harmonia_oitava_descida": 0,
+  "pan_notas": 16,
+  "eco_melodia_notas": 0,
+  "ajustes_refinamento": {
+   "reforco_pcm": true,
+   "pan_por_alvo": {
+    "2": "esquerda",
+    "3": "direita"
+   }
+  },
+  "reforco_pcm": {
+   "aplicado": true,
+   "kick_fm": 0,
+   "kick_psg": 0,
+   "snare_noise": 16
+  }
+ },
+ "bateria_guia": null,
+ "alertas_presenca": null,
+ "refinamento": null,
+ "canais_alvo": {
+  "perfil": "dualpcm",
+  "descricao": "DualPCM (Furnace): FM1-5 + PCM1/2 + PSG1-3 + noise",
+  "ocupacao_antes_pct": {
+   "FM1 melodia": 48.4,
+   "FM2 contramelodia/harmonia": 100.0,
+   "FM3 harmonia": 100.0,
+   "FM4 harmonia/ritmica": 100.0,
+   "FM5 baixo": 100.0,
+   "PCM1 kick": 25.0,
+   "PCM2 snare/tom": 37.5,
+   "PSG1 apoio": 0.0,
+   "PSG2 apoio": 0.0,
+   "PSG3 apoio": 0.0,
+   "Noise hi-hat": 25.0
+  },
+  "ocupacao_depois_pct": {
+   "FM1 melodia": 48.4,
+   "FM2 contramelodia/harmonia": 100.0,
+   "FM3 harmonia": 100.0,
+   "FM4 harmonia/ritmica": 100.0,
+   "FM5 baixo": 100.0,
+   "PCM1 kick": 25.0,
+   "PCM2 snare/tom": 37.5,
+   "PSG1 apoio": 100.0,
+   "PSG2 apoio": 0.0,
+   "PSG3 apoio": 100.0,
+   "Noise hi-hat": 25.0
+  },
+  "preenchimento": {
+   "aplicado": true,
+   "notas_criadas": 160,
+   "por_tipo": {
+    "arpejo_triade_psg1": 128,
+    "dobra_baixo_psg3": 32
+   },
+   "regras": [
+    "so preenche vao; nunca rouba canal nem sacrifica melodia/baixo",
+    "arpejo so com terca conhecida no acorde vigente da fonte",
+    "volumes PSG de preenchimento 8-10/15, abaixo da melodia (sem estridencia)"
+   ],
+   "dobra_baixo": true,
+   "motivo_dobra_baixo": "PSG3 ocioso (<50%)"
+  }
+ },
+ "notas_contadas_no_fur": 291,
+ "notas_esperadas_no_fur": 335,
+ "limites": [
+  "pan do YM2612 é duro (L/centro/R); aplicado no refinamento contra o guia (harmonia), centro sem refinamento; PSG é mono",
+  "pitch bend contado e reportado, não aplicado no MVP",
+  "mudança de tempo: usa o tempo dominante (ver eventos_de_tempo)",
+  "timbre FM de 4 operadores é aproximação do instrumento GM/XG, não reprodução 1:1",
+  "ROM/binário de jogo: use --driver smps (.bin/.asm) ou o .vgm via XGM2/SGDK; ver docs/compatibilidade.md"
+ ],
+ "exports": {
+  "wav": {
+   "arquivo": "vidro-e-sol-md.wav",
+   "bytes": 2565864
+  },
+  "vgm": {
+   "arquivo": "vidro-e-sol-md.vgm",
+   "bytes": 785713
+  },
+  "vgz": {
+   "arquivo": "vidro-e-sol-md.vgz",
+   "bytes": 183028
+  },
+  "mp3": {
+   "arquivo": "vidro-e-sol-md.mp3",
+   "bytes": 350502
+  },
+  "flac": {
+   "arquivo": "vidro-e-sol-md.flac",
+   "bytes": 1418204
+  },
+  "amostra_mp3": {
+   "arquivo": "vidro-e-sol-md-amostra60.mp3",
+   "bytes": 350502
+  }
+ },
+ "wav": {
+  "duracao_seg": 14.55,
+  "sample_rate": 44100,
+  "canais": 2,
+  "pico_dbfs": -0.99,
+  "rms_dbfs": -16.23
+ }
+}

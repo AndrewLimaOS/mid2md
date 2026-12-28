@@ -1,0 +1,91 @@
+name: Build MID2MD (Windows/Mac/Linux)
+
+# Gera executáveis onefile do MID2MD nos três sistemas.
+# - workflow_dispatch: build manual, executáveis como artifacts.
+# - tag v*: além dos artifacts, anexa os executáveis à release.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    name: Build (${{ matrix.nome }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            nome: MID2MD-win
+            arquivo: MID2MD-win.exe
+          - os: macos-latest
+            nome: MID2MD-macos
+            arquivo: MID2MD-macos
+          - os: ubuntu-latest
+            nome: MID2MD-linux
+            arquivo: MID2MD-linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Instalar PyInstaller
+        run: pip install pyinstaller
+      - name: Build onefile
+        env:
+          MID2MD_NAME: ${{ matrix.nome }}
+        run: pyinstaller packaging/mid2md.spec
+      - name: Smoke test (SMPS sem Furnace/ffmpeg)
+        shell: bash
+        run: |
+          # MIDI mínimo gerado na hora: 1 nota, só p/ provar que o
+          # executável roda e gera .bin/.asm/auditoria.
+          python - <<'PY'
+          import struct
+          def vlq(n):
+              out = [n & 0x7F]
+              n >>= 7
+              while n:
+                  out.append(0x80 | (n & 0x7F)); n >>= 7
+              return bytes(reversed(out))
+          ev = b''
+          ev += vlq(0) + b'\xff\x51\x03\x07\xa1\x20'      # 120 BPM
+          ev += vlq(0) + b'\x90\x3c\x64'                  # C4 on
+          ev += vlq(480) + b'\x80\x3c\x40'                # C4 off
+          ev += vlq(0) + b'\xff\x2f\x00'
+          mid = b'MThd' + struct.pack('>IHHH', 6, 0, 1, 480)
+          mid += b'MTrk' + struct.pack('>I', len(ev)) + ev
+          open('smoke.mid', 'wb').write(mid)
+          PY
+          ./dist/${{ matrix.arquivo }} smoke.mid -o smoke-out --driver smps
+          test -f smoke-out/smoke-smps.bin
+          test -f smoke-out/smoke-smps.asm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.nome }}
+          path: dist/${{ matrix.arquivo }}
+
+  release:
+    name: Anexar executáveis à release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Criar/atualizar release com os executáveis
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --title "MID2MD ${{ github.ref_name }}" \
+            --generate-notes artifacts/* \
+          || gh release upload "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" --clobber artifacts/*

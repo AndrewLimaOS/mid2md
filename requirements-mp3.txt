@@ -1,0 +1,15 @@
+# Dependências OPCIONAIS do MID2MD p/ transcrever áudio sem MIDI
+# (o núcleo MIDI -> Mega Drive é só biblioteca padrão, sem pip).
+#
+# Basic Pitch (Spotify) com runtime ONNX, sem o TensorFlow pesado:
+#   Windows:     py -m pip install -r requirements-mp3.txt
+#   Mac/Linux:   python3 -m pip install -r requirements-mp3.txt
+#
+# Recomendado Python 3.10/3.11 (o Basic Pitch declara suporte até
+# 3.11; em 3.12 a instalação padrão pode falhar por causa do
+# TensorFlow — a variante [onnx] é o caminho leve).
+basic-pitch[onnx]
+#
+# Opcional, só p/ --separar (stems antes de transcrever; pesado,
+# traz PyTorch + modelo):
+# demucs
