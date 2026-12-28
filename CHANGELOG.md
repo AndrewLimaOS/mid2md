@@ -1,0 +1,213 @@
+# Changelog
+
+All notable changes to MID2MD are documented in this file.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+[Português abaixo](#português).
+
+## [0.1.0] - 2026-12-28
+
+First public release. MID2MD was built and tested on 2026-12-27/28
+against real songs (a game soundtrack MIDI, a full gospel recording
+with guide MP3, DX7 patch banks and a classic tracker module) and
+published as v0.1.0 with everything below already working.
+
+### Added
+
+- **Core arranger**: reads any GM/XG `.mid`, classifies channels by
+  musical function (most notable melody, bass, harmony, arpeggio,
+  rhythm, counter-melody, drums) and distributes notes across the
+  target driver's channels with Master System-style rules (fixed
+  function per channel, full triad on strong beats, melody > bass
+  root > third > fifth priority), with a full audit of what was
+  kept, discarded, and why.
+- **Driver profiles**: `dualpcm` (YM2612 FM1–5 + 2 PCM channels at
+  13,750 Hz on channel 6 + SN76489 PSG), `pcm` (classic mono PCM,
+  one DAC channel), and `smps` (Sonic 1 SMPS `.bin` + SMPS2ASM
+  `.asm` from the same tokens; structurally validated, not yet
+  play-tested inside a ROM). Compatibility matrix in
+  `docs/compatibilidade.md` (Echo/Fractal/MDSDRV/GEMS planned).
+- **GM/XG → FM instrument mapping** by family/subfamily (16 GM
+  families), drums translated in full (kick/snare/toms on PCM,
+  hats/ride on PSG noise, priority kick > snare > crash > clap >
+  tom > hat > ride > percussion).
+- **Multi-MIDI + MP3 guide, strict mode by default**: every source
+  is measured against the guide (harmonic chroma + onset envelope);
+  a single proven main source supplies melody/bass/harmony,
+  incompatible sources/tracks are rejected with the reason
+  recorded, key/offset/tempo are aligned, and harmony notes that
+  clash with the chord on strong beats are filtered. Free mixing
+  only via `--sem-estrito`.
+- **Guide refinement** (default in strict mode): structure measured
+  by chroma DTW (repeated sections restored, applause/outro
+  excluded), per-note dynamics from the guide, drum hits checked
+  against the guide, iterative brightness matching, hard L/R pan
+  and PSG echo. `--sem-refinar` turns it off.
+- **Channel filling and PCM reinforcement**: empty PSG/FM space is
+  filled only in gaps (triad arpeggio, melody octave echo, square
+  bass doubling, real harmony voices) and drums get saturation,
+  ceiling volume and layered FM/noise reinforcement, so every FM,
+  PCM and PSG channel works and the drums are actually audible.
+- **MP3/audio without MIDI**: transcription via Basic Pitch
+  (draft quality, declared as such), and — when the separator is
+  installed — Demucs `htdemucs` stems by default, transcribed per
+  role (vocals → melody, bass → monophonic low line, other →
+  harmony, drums → onsets from the drum stem, BPM estimated from
+  the drum stem). `--sem-separar` falls back to the full mix.
+- **Optional vocals on DualPCM** (`--vocal`): the guide's voice,
+  separated with Mel-Band Roformer, plays on PCM2 at 13,750 Hz
+  replacing the instrument that carried the melody, mixed to the
+  song's tempo; drums reroute (kick stays on PCM1, snare/toms move
+  to noise where the voice plays). Cached by hash; requires
+  `--mp3` + `--driver dualpcm`.
+- **Custom patches**: DX7 SysEx banks (`.syx` VMEM/VCED), Furnace
+  `.fui`, `.opm`, `.tfi` and DefleMask Genesis `.dmp` (v8/9/11),
+  applied per melody, per GM family/function or from a personal
+  folder (`--patch`, `--patch-familia`, `--patches`), with origin
+  and conversion recorded in the audit.
+- **Tracker `.mod` support**: ProTracker 4-channel and 6/8/16/32
+  variants, with a sample→instrument translator (percussive →
+  PCM/noise drums, short one-shot → PCM, looped sustained → FM
+  patch from spectral analysis, square loop → PSG). Untranslated
+  effects (arpeggio, vibrato…) are counted in the audit, never
+  faked.
+- **Exports**: editable Furnace `.fur`, `.vgm`/`.vgz`, `.wav`,
+  `.mp3`, `.flac`, plus SMPS `.bin`/`.asm`.
+- **Launchers and packaging**: `MID2MD.bat` (Windows),
+  `MID2MD.command` (macOS), `mid2md.sh` (Linux), single-file
+  `mid2md.pyz` zipapp, PyInstaller spec and a GitHub Actions
+  Windows/macOS/Ubuntu build matrix. Python 3 required; Windows
+  and macOS binaries not yet built/tested locally.
+- Bilingual README (English first, complete Portuguese), MIT
+  license, AI assistance notice in both languages.
+
+### Fixed
+
+- **DX7 6→4 operator conversion preserves modulator→carrier
+  pairs**: the first conversion kept the loudest carriers and
+  dropped the attack modulator (the classic E.PIANO 1 lost its
+  tine and sounded wrong). Pairs are now scored by carrier level
+  plus modulator character, the YM2612 algorithm follows the pair
+  structure (2 pairs → alg 4), modulator levels are rescaled with
+  a floor, and sustained patches no longer die in under a second.
+- **`.mod` sample tuning calibration**: module samples carry no
+  declared base note, so assuming every sample was in tune put
+  each instrument in a different key. Each melodic sample's real
+  fundamental is now measured (harmonic sum + autocorrelation),
+  finetune is honored, FM/PSG instruments get an integer shift,
+  melodic PCM gets a corrected base note, and PCM drums play at
+  the written period ratio. Residual tuning is recorded per
+  sample in the audit.
+
+---
+
+<a id="português"></a>
+
+## Português
+
+Todas as mudanças relevantes do MID2MD estão documentadas neste
+arquivo. O formato segue o
+[Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o
+projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
+
+## [0.1.0] - 2026-12-28
+
+Primeiro lançamento público. O MID2MD foi construído e testado em
+27–28/12/2026 contra músicas reais (um MIDI de trilha de jogo, uma
+gravação gospel completa com MP3 guia, bancos de patches DX7 e um
+módulo tracker clássico) e publicado como v0.1.0 já com tudo
+abaixo funcionando.
+
+### Adicionado
+
+- **Arranjador central**: lê qualquer `.mid` GM/XG, classifica os
+  canais por função musical (melodia mais notável, baixo, harmonia,
+  arpejo, rítmica, contramelodia, bateria) e distribui as notas
+  pelos canais do driver alvo com regras estilo Master System
+  (função fixa por canal, tríade completa em tempo forte,
+  prioridade melodia > fundamental do baixo > terça > quinta), com
+  auditoria completa do que foi mantido, descartado e por quê.
+- **Perfis de driver**: `dualpcm` (YM2612 FM1–5 + 2 canais PCM a
+  13.750 Hz no canal 6 + PSG SN76489), `pcm` (PCM mono clássico,
+  um canal DAC) e `smps` (`.bin` SMPS do Sonic 1 + `.asm`
+  SMPS2ASM dos mesmos tokens; validação estrutural, ainda não
+  testado dentro de uma ROM). Matriz de compatibilidade em
+  `docs/compatibilidade.md` (Echo/Fractal/MDSDRV/GEMS planejados).
+- **Mapa de instrumentos GM/XG → FM** por família/subfamília (16
+  famílias GM), bateria traduzida por inteiro (kick/snare/tons no
+  PCM, hats/ride no noise do PSG, prioridade kick > snare > crash
+  > clap > tom > hat > ride > percussão).
+- **Multi-MIDI + MP3 guia, modo estrito por padrão**: cada fonte é
+  medida contra o guia (croma harmônico + envelope de onsets); uma
+  única fonte principal provada fornece melodia/baixo/harmonia,
+  fontes/trilhas incompatíveis são rejeitadas com o motivo
+  registrado, tom/offset/andamento são alinhados e notas de
+  harmonia que chocam com o acorde em tempo forte são filtradas.
+  Mistura livre só com `--sem-estrito`.
+- **Refinamento pelo guia** (padrão no modo estrito): estrutura
+  medida por DTW de croma (seções repetidas restauradas, aplausos
+  e outro fora), dinâmica por nota vinda do guia, bateria
+  conferida contra o guia, brilho casado iterativamente, pan duro
+  L/R e eco no PSG. `--sem-refinar` desliga.
+- **Preenchimento de canais e reforço PCM**: espaço vazio de
+  PSG/FM é preenchido só nos vãos (arpejo da tríade, eco da
+  melodia em oitava, dobra quadrada do baixo, vozes reais de
+  harmonia) e a bateria ganha saturação, volume no teto e camada
+  de reforço FM/noise, para todos os canais FM, PCM e PSG
+  trabalharem e a bateria se ouvir de verdade.
+- **MP3/áudio sem MIDI**: transcrição via Basic Pitch (qualidade
+  de rascunho, declarada como tal) e — com o separador instalado —
+  stems Demucs `htdemucs` por padrão, transcritos por papel
+  (vocal → melodia, baixo → linha grave monofônica, resto →
+  harmonia, bateria → onsets do stem de bateria, BPM estimado do
+  stem de bateria). `--sem-separar` volta à mix completa.
+- **Vocal opcional no DualPCM** (`--vocal`): a voz do guia,
+  separada com Mel-Band Roformer, toca no PCM2 a 13.750 Hz
+  substituindo o instrumento que fazia a melodia, mixada no
+  andamento da música; a bateria se reorganiza (kick continua no
+  PCM1, snare/tons vão para o noise onde a voz toca). Cache por
+  hash; exige `--mp3` + `--driver dualpcm`.
+- **Patches personalizados**: bancos SysEx DX7 (`.syx`
+  VMEM/VCED), `.fui` do Furnace, `.opm`, `.tfi` e `.dmp`
+  DefleMask Genesis (v8/9/11), aplicados na melodia, por
+  família/função GM ou de uma pasta pessoal (`--patch`,
+  `--patch-familia`, `--patches`), com origem e conversão
+  registradas na auditoria.
+- **Suporte a `.mod` de tracker**: ProTracker 4 canais e
+  variantes 6/8/16/32, com tradutor sample→instrumento
+  (percussivo → bateria PCM/noise, one-shot curto → PCM,
+  sustentado com loop → patch FM por análise espectral, quadrada
+  em loop → PSG). Efeitos não traduzidos (arpejo, vibrato…) são
+  contados na auditoria, nunca fingidos.
+- **Exports**: `.fur` editável do Furnace, `.vgm`/`.vgz`, `.wav`,
+  `.mp3`, `.flac`, mais `.bin`/`.asm` SMPS.
+- **Lançadores e empacotamento**: `MID2MD.bat` (Windows),
+  `MID2MD.command` (macOS), `mid2md.sh` (Linux), zipapp de arquivo
+  único `mid2md.pyz`, spec do PyInstaller e matriz de build
+  Windows/macOS/Ubuntu no GitHub Actions. Requer Python 3;
+  binários Windows e macOS ainda não buildados/testados
+  localmente.
+- README bilíngue (inglês primeiro, português completo), licença
+  MIT, aviso de auxílio de IA nos dois idiomas.
+
+### Corrigido
+
+- **Conversão DX7 6→4 operadores preservando pares
+  modulador→carrier**: a primeira conversão guardava os carriers
+  de maior nível e jogava fora o modulador de ataque (o E.PIANO 1
+  clássico perdeu o tine e soou errado). Agora os pares são
+  pontuados por nível do carrier mais caráter do modulador, o
+  algoritmo do YM2612 segue a estrutura de pares (2 pares → alg
+  4), os níveis de modulador são reescalados com piso e patches
+  sustentados não morrem mais em menos de um segundo.
+- **Calibração de afinação de sample `.mod`**: sample de módulo
+  não declara nota base, então assumir todo sample afinado punha
+  cada instrumento num tom. Agora a fundamental real de cada
+  sample melódico é medida (soma harmônica + autocorrelação), o
+  finetune é respeitado, instrumentos FM/PSG recebem shift
+  inteiro, PCM melódico ganha nota base corrigida e a bateria PCM
+  toca na razão do período escrito. O resíduo de afinação fica
+  registrado por sample na auditoria.
+
+[0.1.0]: https://github.com/AndrewLimaOS/mid2md

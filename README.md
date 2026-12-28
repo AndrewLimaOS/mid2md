@@ -21,6 +21,8 @@ kept, discarded, and why.
 > does: MIDI → Mega Drive (Genesis).
 
 Author: **Andrew Lima**. MIT license (see `LICENSE`).
+Version history: [`CHANGELOG.md`](CHANGELOG.md) (current: v0.1.0,
+2026-12-28).
 > **AI assistance notice:** MID2MD is Andrew Lima's project,
 > developed with AI assistance (Muse). The ideas, musical rules,
 > decisions and final verdict are his; the AI helped implement,
@@ -792,6 +794,8 @@ descartado e por quê.
 > Super Magic Drive. MID2MD diz o que faz: MIDI → Mega Drive.
 
 Autor: **Andrew Lima**. Licença MIT (ver `LICENSE`).
+Histórico de versões: [`CHANGELOG.md`](CHANGELOG.md) (atual:
+v0.1.0, 28/12/2026).
 > **Aviso de auxílio de IA:** o MID2MD é um projeto de Andrew
 > Lima, desenvolvido com auxílio de IA (Muse). As ideias, as
 > regras musicais, as decisões e o veredito final são dele; a IA
