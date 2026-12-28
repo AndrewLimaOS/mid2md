@@ -8095,8 +8095,10 @@ def main(argv=None):
     ap.add_argument('--loop', action='store_true',
                     help='SMPS: loop infinito no fim de cada canal '
                          '(padrão: para no fim)')
-    ap.add_argument('--mp3', default=None, metavar='GUIA',
-                    help='áudio-guia (.mp3/.wav) junto do MIDI: '
+    ap.add_argument('--mp3', '--guia', dest='mp3', default=None,
+                    metavar='GUIA',
+                    help='áudio-guia (.mp3/.flac/.wav/.ogg/.m4a) '
+                         'junto do MIDI (--guia é alias): '
                          'relatório de duração/dinâmica/brilho em '
                          'guia-mp3.json')
     ap.add_argument('--mp3-mix', action='store_true',
@@ -8318,6 +8320,12 @@ def main(argv=None):
                               'transcrever).')
             if args.mp3 and not os.path.exists(args.mp3):
                 raise ErroUso('guia não encontrado: %s' % args.mp3)
+            if args.mp3 and os.path.splitext(args.mp3)[1].lower() \
+                    not in EXT_AUDIO:
+                raise ErroUso(
+                    'formato de guia não suportado: %s. Use '
+                    '.mp3/.flac/.wav/.ogg/.m4a em --mp3/--guia.'
+                    % args.mp3)
             if args.mp3_mix and not args.mp3:
                 raise ErroUso('--mp3-mix precisa do guia: '
                               '--mp3 guia.mp3 --mp3-mix')
