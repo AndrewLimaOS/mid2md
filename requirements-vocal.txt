@@ -1,0 +1,15 @@
+# Dependência OPCIONAL do MID2MD p/ a opção --vocal
+# (voz do MP3 guia separada e tocando no PCM2 do DualPCM).
+# O núcleo MIDI -> Mega Drive continua só biblioteca padrão, sem pip.
+#
+# Mel-Band Roformer via audio-separator (UVR), variante CPU:
+#   Windows:     py -m pip install -r requirements-vocal.txt
+#   Mac/Linux:   python3 -m pip install -r requirements-vocal.txt
+#
+# É pesado: traz PyTorch e, na primeira execução, baixa o modelo
+# vocals_mel_band_roformer.ckpt (~913 MB). Em CPU a separação leva
+# minutos por música; o stem fica em cache (por hash do guia) e as
+# próximas execuções da mesma música não separam de novo.
+# Alternativa sem instalar: --vocal-stem voz.wav com a voz já
+# separada por outra ferramenta.
+audio-separator[cpu]

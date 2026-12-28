@@ -1,3 +1,650 @@
+# MID2MD — arranges any MIDI for the Mega Drive on its own
+
+**[English](#english) · [Português](#português)**
+
+<a id="english"></a>
+
+## English
+
+Inspired by MID2SMPS, but without requiring a MIDI pre-split into
+channels: **MID2MD** reads any `.mid` file (GM/XG), classifies each
+channel by musical function (most notable melody, bass, harmony,
+arpeggio, rhythm, drums), distributes the notes across the target
+driver's channels following Master System-style distribution rules,
+and generates the importable file — with a full audit of what was
+kept, discarded, and why.
+
+> Why not "MID2SMD"? It differs by one letter from the existing
+> **MID2SMPS** (ValleyBell's tool for Sonic 1, fixed mapping,
+> requires MIDI pre-split into up to 10 channels), and `.smd` is
+> already the Super Magic Drive ROM format. MID2MD says what it
+> does: MIDI → Mega Drive (Genesis).
+
+Author: **Andrew Lima**. MIT license (see `LICENSE`).
+An original example lives in `exemplos/` (a MIDI composed for this
+repository plus the generated arrangement).
+
+### Philosophy: an arranger that listens and decides, not a mixer
+
+> MID2MD must not just mix one MIDI with another: it has to listen
+> to the original song and decide, like an arranger.
+
+MID2MD **listens to the guide and judges**: it measures every source
+against the MP3 (harmonic chroma + onset envelope), **selects** a
+single main source for melody+bass+harmony, **rejects** incompatible
+sources or tracks (recording why), **aligns** key, offset and tempo,
+and **filters** harmony notes that clash with the chord on strong
+beats. Blind mixing of MIDIs is never the default: with `--mp3`,
+that judgment (strict mode) is the default behavior; without an
+MP3, merging harmony from another source also requires proof of
+harmonic compatibility. The AI part is **transcription** (Basic
+Pitch, when the input is audio) plus **musical judgment by
+analysis** (chroma/onsets/harmony). It is not generative AI and does
+not promise 1:1 timbre — it promises measured, auditable musical
+decisions, with everything rejected always visible.
+
+### How to use
+
+```sh
+# DualPCM profile (Furnace): editable .fur + audio/VGM exports
+python3 mid2md.py <input.mid> -o <output_dir>
+
+# Classic mono PCM profile (YM2612 channel 6 = 1 DAC, no DualPCM)
+python3 mid2md.py <input.mid> -o <output_dir> --driver pcm
+
+# SMPS profile (Sonic 1): .bin + SMPS2ASM .asm for disassemblies
+python3 mid2md.py <input.mid> -o <output_dir> --driver smps
+python3 mid2md.py <input.mid> -o <output_dir> --driver smps --loop
+
+# MIDI + MP3 guide: strict mode + REFINEMENT against the guide are
+# the DEFAULT (proven main source, rejections, harmonic filter,
+# structure/dynamics/drums/timbre/pan/echo measured against the
+# MP3); --sem-refinar turns refinement off; --sem-estrito goes back
+# to free mixing (not recommended)
+python3 mid2md.py <input.mid> --mp3 <guide.mp3> -o <output_dir>
+python3 mid2md.py <input.mid> --mp3 <guide.mp3> --sem-refinar -o <output_dir>
+
+# Optional vocals: the guide's voice, separated with Mel-Band
+# Roformer, playing on DualPCM's PCM2 (see below)
+python3 mid2md.py <input.mid> --mp3 <guide.mp3> --vocal -o <output_dir>
+
+# Several MIDIs of the same song (best-instrument selection)
+python3 mid2md.py a.mid b.mid c.mid -o <output_dir>
+python3 mid2md.py a.mid --midi b.mid --mp3 guide.mp3 -o <output_dir>
+
+# MP3/audio without MIDI (transcribe with Basic Pitch, then arrange)
+python3 mid2md.py <input.mp3> -o <output_dir>
+python3 mid2md.py <input.mp3> --separar -o <output_dir>  # Demucs stems
+```
+
+Windows/Mac/Linux: the core (arrangement + `.fur`/`.bin`/`.asm` +
+audit) is Python 3 standard library only — no pip, no Furnace, no
+ffmpeg. Ways to run it:
+
+| Form | How |
+|---|---|
+| Script | `python3 mid2md.py ...` (Windows: `py mid2md.py ...`) |
+| Single file | `python3 mid2md.pyz ...` (zipapp, tested on Linux) |
+| Executable | `MID2MD-win.exe` / `MID2MD-macos` / `MID2MD-linux` (PyInstaller, via CI — see below) |
+
+Audio/VGM exports (DualPCM profile) are **optional**: if Furnace
+Tracker is installed, the CLI finds it (PATH, common locations per
+OS, `--furnace <path>` or `$FURNACE_BIN`) and generates
+`.wav`/`.vgm`/`.vgz`; `.mp3` and `.flac` (lossless, same duration)
+come from the WAV via ffmpeg (`--ffmpeg`/`$FFMPEG_BIN`), in both
+profiles (in SMPS the render is an audible Furnace preview, file
+`<name>-smps-preview.fur`; the game file remains `.bin`/`.asm`).
+Without them, the `.fur` and the audit are generated anyway and the
+warning says exactly what was missing. `--sem-exports` skips this
+step. (Flag names are in Portuguese: `--sem-*` means "without",
+`--separar` means "separate", `--refinar` means "refine",
+`--estrito-mp3` means "strict to the MP3".)
+
+#### Outputs per profile
+
+**DualPCM** (11 channels: FM1–FM5 + PCM1/2 on YM2612 channel 6,
+PSG1–PSG3 + SN76489 noise):
+
+| File | What it is |
+|---|---|
+| `<name>-md.fur` | editable Furnace module (master format) |
+| `<name>-md.vgm` / `.vgz` | *direct stream* VGM (required for DualPCM); also works for XGM2/SGDK |
+| `<name>-md.wav` / `.mp3` / `.flac` | full render (FLAC lossless) |
+| `<name>-md-amostra60.mp3` | first up to 60 s for a quick listen |
+| `auditoria.json` | full arrangement audit |
+
+**Mono PCM** (10 channels: FM1–FM5 + 1 DAC on YM2612 channel 6,
+PSG1–PSG3 + noise): same outputs as DualPCM (`.fur`/`.vgm`/audio),
+for games/drivers without DualPCM. A single PCM means
+kick/snare/tom/crash compete for the same channel by priority
+(kick > snare > crash > clap > tom); hats/ride stay on noise. What
+is lost vs DualPCM is measured in the audit (same-step drum
+conflicts).
+
+**SMPS** (Sonic 1 format: 5 FM + 1 DAC + PSG1/2 + PSG3 noise):
+
+| File | What it is |
+|---|---|
+| `<name>-smps.bin` | binary SMPS song (pointers relative to start, embedded FM voices) |
+| `<name>-smps.asm` | same arrangement as editable SMPS2ASM for Sonic 1/2/3K disassemblies and Flamedriver |
+| `auditoria-smps.json` | audit + structural validation of the `.bin` |
+| `<name>-smps.wav` / `.mp3` / `.flac` | audible preview of the SMPS arrangement (Furnace render) |
+
+Options: `--titulo "..."` (title), `--amostra-seg N` (sample
+seconds), `--sem-exports`, `--driver dualpcm|pcm|smps`, `--loop`
+(SMPS: infinite loop; default stops at the end), `--mp3 <guide>`,
+`--mp3-mix`, `--estrito-mp3` (explicit; already the default with
+`--mp3`), `--sem-estrito` (free mixing, not recommended),
+`--refinar` (explicit; already the default in strict mode with
+`--mp3`), `--sem-refinar`, `--sem-preencher` (no channel fill),
+`--sem-reforco-pcm` (no PCM drum reinforcement), `--separar`,
+`--vocal` (optional, see below), `--vocal-modelo`, `--vocal-limiar`,
+`--vocal-stem`, `--furnace <path>`, `--ffmpeg <path>`.
+
+#### Every channel working (musical fill)
+
+No melodic channel sits idle when there is material: besides the
+natural harmony overflow into the PSGs, the fill (default in the
+dualpcm/pcm profiles, `--sem-preencher` turns it off) only occupies
+gaps, never stealing a channel, never sacrificing melody/bass, and
+never inventing a note outside the source's current chord:
+
+| Channel | Role |
+|---|---|
+| FM1 | melody |
+| FM2–FM4 | countermelody/harmony/rhythm (chord split into real voices: third on one FM, fifth on another; hard L/R pan on harmony) |
+| FM5 | bass |
+| PCM1 / mono PCM | kick (foundation) |
+| PCM2 | snare/tom/crash/clap |
+| PSG1 | arpeggio of the current triad (root/third/fifth, the Master System lesson) in the gaps |
+| PSG2 | melody double/echo at the octave, low volume |
+| PSG3 | square bass double (body) when the guide is heavy in the low end or PSG3 is idle; Latin percussion |
+| Noise | supporting hats/ride/crash |
+
+The audit carries `canais_alvo.ocupacao_antes_pct` /
+`ocupacao_depois_pct` (% of active steps per channel) and the
+created notes by type. PCM drums get volume/body reinforcement by
+default (saturation + sustain tail on the samples, volume column at
+the ceiling, FM sine-drop layer on the kick and short noise on the
+snare when a channel is free at that step; `--sem-reforco-pcm`
+restores the previous behavior) — drums that exist on paper but
+cannot be heard in the mix are a defect, not a style.
+
+### Using MP3
+
+**Together with the MIDI (guide):** the MP3 is the reference the
+arrangement must follow — and **strict mode is the default**
+whenever `--mp3` is present (the `--estrito-mp3` flag exists as the
+explicit form; `--sem-estrito` turns it off and returns to free
+mixing, **not recommended**). In strict mode, every source is
+measured against the guide (chroma in 0.5 s frames with a search
+over offset −10..+10 s, transposition −6..+6 semitones and time
+scale; onset correlation; estimated key; internal dissonance). A
+**single main source** provides melody+bass+harmony; another source
+only enters for a function missing from the main one **and** with
+harmonic proof (chroma against the MP3 and strong-beat clash not
+getting worse); **merging harmony from different sources is
+forbidden**. Offset/transposition/scale are only applied with
+measured gain. After allocation, a **harmonic-fit filter** moves or
+removes harmony/countermelody/rhythm notes on strong beats that
+clash (semitone/tritone against root/third) — melody and bass are
+never altered. Per-source diagnostics, rejections with reasons, and
+dissonance before/after live in `fontes.json`/`auditoria.json` and
+are printed to the terminal: the judgment is visible, not just the
+result. If no source matches the MP3 well (low chroma), the program
+says so — the MP3 is probably another version/arrangement, and
+following it strictly means transcribing the MP3 and using the
+transcription as the main source.
+
+```sh
+python3 mid2md.py song.mid --mp3 guide.mp3 -o out             # strict + refinement (default)
+python3 mid2md.py song.mid --mp3 guide.mp3 --sem-refinar -o out
+```
+
+It also generates `guia-mp3.json` with guide vs MIDI duration
+(warning if they diverge by >2 s or >3%), RMS loudness per bar and
+per 4-bar section, spectral centroid (brightness), and low/high
+energy. The guide may be `.mp3` or `.wav` (`.wav` needs no ffmpeg;
+MP3 uses ffmpeg to decode). With the launchers, drag the `.mid` and
+the `.mp3` together.
+
+#### Refinement against the guide (default in strict mode)
+
+After choosing the source and filtering clashes, MID2MD runs a
+**measurement-guided refinement cycle** against the base MP3
+(`--refinar` is the explicit form; `--sem-refinar` turns it off and
+restores the previous behavior). Every step records before/after in
+`auditoria.json`/`guia-mp3.json` (`refinamento` key) and in the
+terminal:
+
+1. **Structure/duration** — DTW alignment of per-bar chroma between
+   guide and source. A guide passage with no counterpart only
+   becomes a **repetition of a MIDI section** with chroma
+   similarity ≥ 0.82 and compatible dynamics (on a loop tie, the
+   most recent occurrence repeats). Outro/applause/room noise at
+   the end of the recording is identified (high high-frequency
+   energy, falling dynamics) and **not invented** — the source
+   duration is kept and the report says what the extra material is.
+2. **Dynamics and per-note expression** — per-bar guide factor
+   (RMS vs median, smoothed, 0.7–1.15) multiplied by the guide's
+   loudness at each melody/bass note onset (exponent 0.25, clamped
+   0.88–1.10; melody with an audible floor). Soft intros and loud
+   choruses follow the guide without flattening. With refinement,
+   `--mp3-mix` is not applied again.
+3. **Drums against the guide** — kick (low) and snare (high) onsets
+   detected in the guide are compared with the arrangement's hits
+   (±1 step tolerance, precision/recall recorded). A strong guide
+   hit that is missing is added on the grid (only flux ≥ p80, cap
+   of 15% of existing hits); an arrangement hit in a bar where the
+   guide has no drums **and is quiet** (intro or far below the
+   median) is turned down ×0.7. Conservative thresholds: weak
+   detection in the middle of the song does not erase good drums.
+4. **Iterative timbre/brightness** (DualPCM with exports) — renders
+   a passage of up to ~120 s in Furnace, measures spectral centroid
+   and band energy (low/mid/high) per bar of render vs guide,
+   adjusts safe global parameters (FM modulator TL = brightness,
+   feedback, PSG/noise/bass/harmony volume; melody only drops 1–2
+   columns against clipping) and re-renders up to 3 times, keeping
+   the **best measured** result (spectral distance + peak penalty).
+   If it does not improve, it reverts to the base settings. In
+   SMPS, structure/dynamics/drums apply to the `.bin`/`.asm` and
+   pan/echo appear in the preview.
+5. **Hardware space/stereo** — the guide's width and L/R balance
+   (including per band) decide the **hard pan** of
+   harmony/countermelody/arpeggio/rhythm on the FM channels
+   (effect `80xx`: `00` left, `FF` right), respecting the source
+   MIDI pan at the extremes; melody/bass/drums stay centered and
+   the Mega Drive PSG is mono. If the guide's tail is reverberant
+   (stereo guide with measured tail ≥ 0.40), a **short, quiet PSG
+   echo** (~0.35 s, volume 8/15) joins behind the melody, only on
+   a free support channel.
+
+Honest limit: "more perfect against the MP3" = measurably closer in
+structure, dynamics, drums and brightness. FM timbre remains an
+approximation of the recorded instrument and, without `--vocal`
+(below), the recording's vocal becomes FM melody, not voice.
+Without Furnace, steps 1–3 and 5 still run; only the timbre
+iteration is skipped and recorded.
+
+#### Vocals on DualPCM (optional: `--vocal`)
+
+With `--vocal`, the guide's voice is separated with **Mel-Band
+Roformer** (`vocals_mel_band_roformer.ckpt` via
+[audio-separator](https://github.com/nomadkaraoke/python-audio-separator)/UVR)
+and plays **for real on DualPCM's PCM2**, at 13,750 Hz, in per-bar
+chunks aligned to the grid and to strict mode's offset:
+
+```sh
+python3 mid2md.py song.mid --mp3 guide.mp3 --vocal -o out
+# optional adjustments:
+python3 mid2md.py song.mid --mp3 guide.mp3 --vocal \
+    --vocal-limiar 0.3 --vocal-modelo other_model.ckpt -o out
+# already have the voice separated? skip Roformer:
+python3 mid2md.py song.mid --mp3 guide.mp3 \
+    --vocal-stem voice.wav -o out
+```
+
+Arrangement rules with vocals:
+
+- **Substitution**: where there is voice, the instrument that was
+  playing its role (FM melody + PSG melody double/echo) steps
+  aside — no doubling the voice. In instrumental passages, the FM
+  melody returns.
+- **Drums**: kick stays on **PCM1**; snare/tom/crash/clap move from
+  PCM2 to the **noise** channel in vocal bars (winning over
+  hat/ride on the same step) and return to PCM2 where there is no
+  voice.
+- **Per-bar vocal map**: a bar counts as "with vocal" if the
+  separated voice's RMS is ≥ `--vocal-limiar` (default 0.35) of the
+  strongest bar, with an absolute floor against noise. Map,
+  removals, migrations and sizes live in `auditoria.json` (`vocal`
+  key) and in the terminal.
+- **Mix**: the band is turned down a little (FM/PSG/noise/drums)
+  so the voice sits in front; the voice goes through gentle
+  compression and saturation for intelligibility on PCM.
+- Only in the **DualPCM** profile and only with an `--mp3` guide.
+  In mono PCM the voice would take the only PCM and the whole drum
+  kit would fall to noise; in SMPS there is no voice sample — in
+  those profiles the program stops with a clear error. **Off by
+  default**: without `--vocal`, the result is bit-for-bit the same
+  as before.
+
+Requirements: `pip install -r requirements-vocal.txt`
+(`audio-separator[cpu]`; heavy, brings PyTorch and downloads the
+~913 MB model on first run). On CPU, separation takes **minutes per
+song**; the stem is **cached by guide hash + model**
+(`~/.cache/mid2md/vocal/`, or `$MID2MD_VOCAL_CACHE`) and running
+the same song again does not separate it twice. Without the
+separator installed, the program stops with the exact install
+command, generating no fake file.
+
+Honest limits: 13,750 Hz is DualPCM's ceiling — the body of the
+voice remains, brightness and sibilance above ~6.9 kHz are cut
+(chip lo-fi, recognizable and charming, not the recording). The
+full-song vocal sample is **megabytes**: it fits in a
+`.vgm`/demonstration, not in a period ROM; for a game, the way is
+a short sung phrase. And the **rights to the extracted voice belong
+to whoever recorded it** — private/study use; publishing is the
+publisher's decision and risk.
+
+**Without MIDI (transcription):** pass the audio as input.
+
+```sh
+python3 mid2md.py song.mp3 -o out            # .mp3/.wav/.ogg/.flac
+python3 mid2md.py song.mp3 --separar -o out  # Demucs stems first
+```
+
+Transcription is done by **Basic Pitch** (Spotify), which must be
+installed — MID2MD detects the executable/module (including a
+`.venv-mp3` next to the program) and, if not found, stops with the
+exact install command, generating no fake file:
+
+```sh
+# Windows
+py -m pip install "basic-pitch[onnx]"
+# Mac/Linux
+python3 -m pip install 'basic-pitch[onnx]'
+```
+
+The `[onnx]` variant avoids the heavy TensorFlow; Python 3.10/3.11
+recommended. `pip install -r requirements-mp3.txt` also works.
+`--separar` uses **Demucs** (heavy, PyTorch) to separate
+vocals/bass/other and transcribe each stem into its own MIDI
+channel (drums are not transcribed). The output keeps
+**`transcrito.mid`** for you to review and fix before trusting the
+arrangement: dense-mix transcription makes mistakes, ghost notes
+appear and drums vanish — it is a draft, never 1:1. Measured in
+testing (DualPCM render transcribed back to MIDI): 960 notes
+transcribed, onset precision 61.8% and recall 35.8% against the
+original MIDI's melodic notes (50 ms tolerance). With the
+launchers, drag just the `.mp3`/`.wav`.
+
+To import into modifiable games, see
+[`docs/compatibilidade.md`](docs/compatibilidade.md) (Portuguese):
+coverage is by **driver family** (SMPS, GEMS, Echo, Fractal,
+MDSDRV, XGM2, Furnace/DefleMask, VGM) — there is no universal
+patch, because inserting into a specific ROM depends on that game's
+disassembly/space. MID2MD generates each family's importable file
+plus the guide.
+
+### Several MIDIs of the same song
+
+Pass two or more `.mid` files (positional, or repeating `--midi`).
+**With `--mp3`, strict mode applies** (above): one main source
+proven against the guide and rejections recorded — no merging
+everyone's harmony. **Without MP3**, scoring selection with harmonic
+proof applies: every track of every source is classified by
+function and scored by notability, completeness (covered duration),
+healthy density, velocity and **consensus** (a note appearing in 2+
+sources is worth more). With `--mp3 guide.mp3`, scoring also gains
+correlation of the track's onsets with the guide's per-bar dynamics
+and register compatibility with the guide's brightness — the MP3
+helps choose the source closest to the original.
+
+Automatic alignment: common grid at the first MIDI's BPM (or
+`--bpm N`), initial offset from the first onset, and transposition
+detected by pitch-class histogram (a source in another key is
+transposed to the reference key; confidence recorded). Melody,
+bass, countermelody and rhythm come from **a single source**
+(phrasing intact, no note-by-note Frankenstein); harmony from
+another source only merges with **proof of harmonic compatibility**
+against the reference (strong-beat clash may not worsen by more
+than 2 points; rejection recorded in `fontes.json`), with exact
+dedupe, and drums merge with dedupe (kick/snare win conflicts in
+the allocator). Everything is in `fontes.json`: which file each
+function came from, every candidate's score, and why the winner
+won.
+
+Limits: sources with very different tempo/structure align poorly
+(check offset/confidence/duration in `fontes.json`); the MP3 guide
+helps choose, it does not guarantee 1:1 timbre. With the launchers,
+drag several files at once (`.mid`s and, if you want, an `.mp3`
+guide).
+
+### Layered architecture
+
+1. **Own MIDI parser** — formats 0/1, *running status*, note
+   on/off, program change + banks (GM/XG), CC7 volume, CC11
+   expression, CC10 pan, CC64 sustain (note held until the pedal
+   lifts), pitch bend (counted/reported), tempo map, time
+   signature, track names, SysEx (counted).
+2. **Musical analysis** — each MIDI channel is classified by
+   function: melody (highest "notability": register, velocity,
+   monophony, program family, density, track-name hint), bass,
+   countermelody, harmony, arpeggio, rhythm, drums (channel 10 or
+   XG drum bank).
+3. **Voice allocator per driver profile** — Master System-style
+   rules, generic for any profile (`PERFIS` in the code):
+   - fixed function per channel (e.g. DualPCM: FM1 melody, FM2
+     countermelody/harmony, FM3 harmony, FM4 harmony/rhythm, FM5
+     bass, PCM1 kick, PCM2 snare/tom, PSG1–3 overflow/echo, noise
+     hi-hat; SMPS: same with 1 DAC and PSG3 noise);
+   - stable decision per 4-bar section: the same chord voice
+     returns to the same target channel — a chord is never cut in
+     the middle of a section (the Synth Brass lesson);
+   - per-note priority: melody > bass root > third > fifth >
+     countermelody > harmony > rhythm > arpeggio; the chord role
+     (third/fifth/root/extension) counts;
+   - *voice-stealing* only from lower priority, never from
+     melody/bass;
+   - exact duplication already sounding is discarded; excess notes
+     double on PSG (with octave transposition if outside the
+     SN76489's useful range) or are discarded — **everything is
+     accounted for** in the audit.
+4. **Timbres** — GM/XG program → family/subfamily → 4-operator FM
+   patch (full table below), with dedicated subfamilies (nylon
+   guitar, harpsichord, Hammond vs church organ, solo vs ensemble
+   strings, choir, acoustic vs electric bass, trumpet, sax,
+   clarinet…). A distorted-guitar melody uses the *lead* patch
+   (presence over the backing). **Volume**: Furnace's volume column
+   is exponential (~0.75 dB/unit on FM/PCM, ~2 dB on PSG, measured
+   by rendering isolated notes) — each function has a high base
+   (melody 124, bass 121, harmony 108…) and velocity/CC only
+   modulate around it, with an audible floor. Mapping velocity
+   linearly to 18–127 threw drums and soft notes 10–40 dB below the
+   ceiling (that was drums vanishing in the mix: kick peak
+   −21 dBFS, noise RMS −70 dBFS against −18.6 dBFS for the full
+   render).
+5. **Per-driver writers**:
+   - `.fur` writer validated by rendering in Furnace: format v219,
+     chips `0xBE` (YM2612 DualPCM) + `0x03` (SN76489), 64-row
+     patterns with deduplication, row = sixteenth note. Measured
+     calibration on Furnace 0.6.8.3: with *virtual tempo* 150/150,
+     `ticks per second` needs twice the naive formula, otherwise
+     the render comes out at half tempo.
+   - Sonic 1 SMPS per the scene's public documentation (Flamewing's
+     SMPS2ASM): header with FM count (6, including DAC)/PSG (3),
+     tempo divider + main chosen to match the BPM
+     (frames/unit = divider × main/(main−1) at 60 Hz), embedded
+     25-byte FM voices (S1 driver operator order), DAC `$81`
+     kick/`$82` snare/`$83`+`$88`–`$8B` timpani, PSG3 noise
+     (`F3`), hard pan per FM channel from the MIDI pan, per-note
+     volume via `E6`/`EC`, basic modulation if the melody source
+     uses CC1, optional loop via `F6`. The `.asm` comes from the
+     same notes (SMPS2ASM macros), ready to assemble with
+     `SonicDriverVer` 1/2/3/5 depending on the target game/driver.
+
+### Instrument translation (GM/XG → Mega Drive)
+
+No instrument falls into a wrong generic patch or vanishes without
+a record: the audit carries `instrumentos_traducao` (program, GM
+name, family, patch, function, destination channel, notes
+in/kept) and `alocacao.bateria_traducao` (GM percussion note →
+type). The 16 GM families:
+
+| GM programs | Family | FM patch |
+|---|---|---|
+| 0–3 piano | piano | FM piano (fast attack, piano decay) |
+| 4–5 electric piano | epiano | FM epiano |
+| 6 harpsichord / 7 clavinet | cravo / clav | FM harpsichord / clav (short, bright) |
+| 8–15 chromatic percussion | celesta/sino/marimba/harpa | FM celesta, bell, marimba, harp |
+| 16–18 Hammond/rock organ | orgao_hammond | additive FM organ (alg. 7) |
+| 19–20 church/reed organ | orgao_igreja | soft FM organ, slow attack |
+| 21–23 accordion/harmonica | acordeao | FM accordion |
+| 24–25 nylon/steel guitar | violao | FM acoustic guitar |
+| 26–27 jazz/clean guitar | guitarra_limpa | FM clean guitar |
+| 28 muted / 29–31 distortion | muted / dist | FM muted / dist |
+| 32 acoustic bass | baixo_acustico | FM acoustic bass (body, little brightness) |
+| 33–37 electric/slap bass | baixo_eletrico | FM electric bass (pick) |
+| 38–39 synth bass | baixo_synth | FM synth bass |
+| 40–44 solo strings | cordas_solo | FM solo strings |
+| 45 pizzicato / 46 harp / 47 timpani | pizzicato/harpa/percussivo | dedicated FM |
+| 48–51 ensemble/synth strings | cordas_ensemble | FM ensemble (slow attack, behind) |
+| 52–54 choir/voice | coro | FM choir |
+| 55 orchestra hit, 61–63 brass | brass | FM brass |
+| 56/59 trumpet, 57/58/60 trombone/tuba | trompete/trombone | dedicated FM |
+| 64–67 sax, 68–70 oboe/bassoon, 71 clarinet | sax/reed/clarinete | dedicated FM |
+| 72–79 winds (flute etc.) | flauta | FM flute |
+| 80–87 synth lead | lead | FM lead |
+| 88–95 synth pad | pad | FM pad |
+| 96–103 synth effects | fx_synth | FM fx (approximation) |
+| 104–111 ethnic | etnico | FM ethnic (approximation) |
+| 112–119 melodic percussion | percussivo | FM percussive |
+| 120–127 sound effects | fx_synth | documented approximation |
+
+Distribution and presence are measured per stem (isolated renders
+of melody/countermelody/harmony/bass/drums/PSG): no present stem
+may be inaudible or dominate the melody. Harmony in the melody's
+register loses volume; pad/strings/choir more than an octave above
+drop an octave (recorded under `mix` in the audit).
+
+### Drum translation (GM 27–87 → Mega Drive)
+
+Fixed, musical distribution with no silent discards — every
+percussion note becomes a type with a destination; same-step
+conflicts follow the priority kick > snare > crash > clap > tom >
+open hat > closed hat > ride > perc, with channel *fallback* when
+available (crash/clap fall to noise if PCM2 is busy), all accounted
+for (`bateria_por_tipo`, `bateria_fallbacks`, `descartes_bateria`).
+
+| GM notes | Type | DualPCM | SMPS |
+|---|---|---|---|
+| 35–36 kick drum | kick | PCM1 (foundation, kick only) | DAC $81 |
+| 38/40 snare | snare | PCM2 | DAC $82 |
+| 39 clap | clap | PCM2 (noise fallback) | DAC $82 (noise fallback) |
+| 41/43/45/47/48/50 toms, 60–66 bongo/conga/timbale, 78–79 cuíca, 86–87 surdo | tom | PCM2 with pitch from the note | DAC timpani $88–$8B |
+| 42/44 closed/pedal hi-hat | hat_fechado | PSG noise, short envelope | PSG3 noise |
+| 46 open hi-hat | hat_aberto | PSG noise, long envelope | PSG3 noise |
+| 49/52/55/57 crash/china/splash | crash | PCM2 (body) or open noise | long PSG3 noise |
+| 51/53/59 ride/bell | ride | medium PSG noise | PSG3 noise |
+| 54/69/70/73/74/82 tambourine/cabasa/maraca/guiro/shaker, 27–30 effects | perc_noise | short PSG noise | PSG3 noise |
+| 31–34/37/56/58/67/68/71/72/75–77/80/81/83–85 cowbell/agogô/claves/blocks/triangle/etc. | perc | short square PSG blip on a support channel (without stealing a harmony cell) | PSG3 noise |
+
+Volume per type is normalized with an audible floor and respected,
+reinforced velocity (saturation + tail + FM/noise layer): kick
+124–127, snare 122–127, tom 120–127, hats/ride on noise 12–15 (of
+15) — drums present without swallowing the melody. Kick/snare/tom
+samples come from the **TheRealCounterGM** soundfont (Andrew Lima)
+with gentle saturation for body; SMPS uses the Sonic 1 DAC samples.
+
+**Drums from the MP3 guide** (default on in strict mode with
+`--mp3`; turn off with `--sem-bateria-guia`): the guide is analyzed
+in low envelope (<150 Hz, kick) and high/noisy envelope (>3 kHz,
+snare/hat) per sixteenth note. If the MIDI already has good drums,
+only their volume is reinforced by the strength detected in the
+guide. If the MIDI's drums are weak/absent and the guide's are
+clear, a conservative pattern is inferred from the MP3's peaks
+(detected kick/snare + eighth-note hats where high energy is
+continuous), marked as inferred in the audit (`bateria_guia`). The
+guide also produces `alertas_presenca`: strong energy in a band
+with no corresponding MIDI instrument becomes an alert — an
+instrument without a source is not invented. Limit: envelope
+detection in a dense mix is approximate (bass and kick blur in the
+low band).
+
+### Audit (`auditoria.json` / `auditoria-smps.json`)
+
+Notes in/kept/discarded by reason, function and target channel;
+classified channels with the why; quantization error to the
+sixteenth-note grid; complete-triad rate on strong beats
+before/after; BPM used and tempo events; pitch bend/pan/sustain
+counted. DualPCM: MIDI vs render duration, WAV peak/RMS and onsets
+read back from the `.fur`. SMPS: chosen tempo and resulting BPM,
+voices, bytes per channel and **structural validation of the
+`.bin`** (its own parser re-reads header/pointers/streams and checks
+notes and durations per channel against the arrangement).
+
+### Example
+
+`exemplos/vidro-e-sol.mid` is a short original theme (melody,
+harmony, bass and GM drums). Run:
+
+```sh
+python3 mid2md.py exemplos/vidro-e-sol.mid -o out
+```
+
+and compare with the already generated
+`exemplos/vidro-e-sol-md.mp3` / `exemplos/vidro-e-sol-md.fur`.
+
+### Multiplatform build
+
+- **Zipapp** (single file, needs Python 3):
+  ```sh
+  mkdir -p /tmp/mid2md-zipapp && cp mid2md.py /tmp/mid2md-zipapp/__main__.py
+  python3 -m zipapp /tmp/mid2md-zipapp -p '/usr/bin/env python3' -o mid2md.pyz
+  ```
+  This repository's `mid2md.pyz` was generated and tested this way
+  on Linux (DualPCM and SMPS profiles, numbers identical to the
+  script).
+- **Executable without Python** (PyInstaller onefile):
+  ```sh
+  pip install pyinstaller
+  pyinstaller packaging/mid2md.spec   # produces dist/MID2MD[.exe]
+  ```
+  There was no PyInstaller in this phase's development environment,
+  so the local build was not run here — spec and CI are ready and
+  the smoke test runs in CI. Honestly: the Windows/Mac binary was
+  **not** tested locally.
+- **CI** (`.github/workflows/build.yml`): a
+  windows-latest/macos-latest/ubuntu-latest matrix produces
+  `MID2MD-win.exe`/`MID2MD-macos`/`MID2MD-linux` as artifacts
+  (manually via *workflow_dispatch* or on a `v*` tag, which also
+  attaches the executables to the release), with an SMPS smoke test
+  on each OS.
+
+### Honest limits
+
+- **FM timbre is an approximation**, not a 1:1 reproduction of the
+  GM/XG instrument. Notes/rhythm/structure are faithful within the
+  profile's polyphony; layers doubling the same pitch are merged.
+- **Pitch bend is not applied** (counted and reported). Hard pan
+  (L/center/R): in SMPS from the MIDI pan; in DualPCM from
+  refinement against the guide (without guide/refinement, center).
+- **Tempo changes**: uses the dominant tempo and reports events.
+- **Sixteenth-note grid**: triplets/32nds are quantized to the
+  nearest row (error reported).
+- **SMPS not yet tested in a ROM/emulator** — validation is
+  structural (own parser) against the documented specification.
+  The first real test is assembling the `.asm` in a Sonic 1
+  disassembly.
+- **"Every modifiable game"** = coverage by driver family, not a
+  universal patch (see `docs/compatibilidade.md`).
+- Very long songs: DualPCM has the `.fur` format's limit of 256
+  orders/patterns per channel (clear error if exceeded).
+- **Vocals (`--vocal`)**: 13,750 Hz ceiling, megabyte-sized sample,
+  rights belong to whoever recorded the voice (see the vocal
+  section above).
+
+### Next steps
+
+1. Test the SMPS `.asm` assembled in a Sonic 1 disassembly
+   (emulator) and adjust what the ear points out.
+2. Next exporters by family: Echo (ESF), Fractal (via Furnace),
+   MDSDRV (MML), GEMS — order and rationale in
+   `docs/compatibilidade.md`. XGM2 is already viable today via
+   `.vgm`.
+3. Per-instrument timbre from the guide (stems + optimizing FM by
+   each layer's spectrum); today refinement adjusts global
+   brightness/volumes measured against the whole guide.
+4. Pitch bend on DualPCM via Furnace effects; per-section variable
+   tempo.
+
+---
+
+<a id="português"></a>
+
+## Português
+
 # MID2MD — arranja qualquer MIDI para o Mega Drive sozinho
 
 Inspirado no MID2SMPS, mas sem exigir MIDI pré-dividido em canais:
@@ -17,7 +664,7 @@ Autor: **Andrew Lima**. Licença MIT (ver `LICENSE`).
 Exemplo original em `exemplos/` (MIDI composto para este
 repositório + arranjo gerado).
 
-## Filosofia: arranjador que ouve e decide, não misturador
+### Filosofia: arranjador que ouve e decide, não misturador
 
 > O MID2MD não pode só misturar um MIDI com outro: ele tem que
 > ouvir a música original e decidir, como um arranjador.
@@ -36,7 +683,7 @@ musical por análise** (croma/onsets/harmonia). Não é IA generativa
 e não promete timbre 1:1 — promete decisão musical medida e
 auditável, com o que foi rejeitado sempre visível.
 
-## Como usar
+### Como usar
 
 ```sh
 # Perfil DualPCM (Furnace): .fur editável + exports de áudio/VGM
@@ -86,7 +733,7 @@ saem do WAV via ffmpeg (`--ffmpeg`/`$FFMPEG_BIN`), nos dois perfis
 Sem eles, o `.fur` e a auditoria são gerados do mesmo jeito e o aviso
 diz exatamente o que faltou. `--sem-exports` pula essa etapa.
 
-### Saídas por perfil
+#### Saídas por perfil
 
 **DualPCM** (11 canais: FM1–FM5 + PCM1/2 no canal 6 do YM2612,
 PSG1–PSG3 + noise do SN76489):
@@ -122,9 +769,11 @@ no fim), `--mp3 <guia>`, `--mp3-mix`, `--estrito-mp3` (explícito;
 já é o padrão com `--mp3`), `--sem-estrito` (mistura livre, não
 recomendado), `--refinar` (explícito; já é o padrão no estrito com
 `--mp3`), `--sem-refinar`, `--sem-preencher`, `--sem-reforco-pcm`,
-`--separar`, `--furnace <caminho>`, `--ffmpeg <caminho>`.
+`--separar`, `--vocal` (opcional, ver abaixo), `--vocal-modelo`,
+`--vocal-limiar`, `--vocal-stem`, `--furnace <caminho>`,
+`--ffmpeg <caminho>`.
 
-### Todos os canais trabalhando (preenchimento musical)
+#### Todos os canais trabalhando (preenchimento musical)
 
 Nenhum canal melódico fica parado havendo material: além do
 transbordo natural da harmonia p/ os PSG, o preenchimento (padrão
@@ -153,7 +802,7 @@ canal livre no passo; `--sem-reforco-pcm` volta ao comportamento
 anterior) — bateria que existe no papel mas não se ouve na mix é
 defeito, não estilo.
 
-## Como usar MP3
+### Como usar MP3
 
 **Junto do MIDI (guia):** o MP3 é a referência que o arranjo tem
 que seguir — e o **modo estrito é o padrão** sempre que há `--mp3`
@@ -191,7 +840,7 @@ Guia pode ser `.mp3` ou `.wav` (`.wav` dispensa ffmpeg; MP3 usa o
 ffmpeg p/ decodificar). Nos lançadores, arraste o `.mid` e o `.mp3`
 juntos.
 
-### Refinamento contra o guia (padrão no modo estrito)
+#### Refinamento contra o guia (padrão no modo estrito)
 
 Depois de escolher a fonte e filtrar os choques, o MID2MD faz um
 **ciclo de refinamento guiado por medição** contra o MP3 base
@@ -244,9 +893,67 @@ terminal:
 
 Limite honesto: "mais perfeita ao MP3" = mais perto **medido** em
 estrutura, dinâmica, bateria e brilho. O timbre FM continua
-aproximação do instrumento gravado e o vocal da gravação vira
-melodia FM, não voz. Sem Furnace, os passos 1–3 e 5 rodam mesmo
+aproximação do instrumento gravado e, sem `--vocal` (abaixo), o
+vocal da gravação vira melodia FM, não voz. Sem Furnace, os passos 1–3 e 5 rodam mesmo
 assim; só a iteração de timbre é pulada e registrada.
+
+#### Vocais no DualPCM (opcional: `--vocal`)
+
+Com `--vocal`, a voz do guia é separada com **Mel-Band Roformer**
+(`vocals_mel_band_roformer.ckpt` via
+[audio-separator](https://github.com/nomadkaraoke/python-audio-separator)/UVR)
+e toca **de verdade no PCM2** do DualPCM, a 13.750 Hz, em chunks
+por compasso alinhados à grade e ao offset do modo estrito:
+
+```sh
+python3 mid2md.py musica.mid --mp3 guia.mp3 --vocal -o saida
+# ajustes opcionais:
+python3 mid2md.py musica.mid --mp3 guia.mp3 --vocal \
+    --vocal-limiar 0.3 --vocal-modelo outro_modelo.ckpt -o saida
+# já tem a voz separada? dispensa o Roformer:
+python3 mid2md.py musica.mid --mp3 guia.mp3 \
+    --vocal-stem voz.wav -o saida
+```
+
+Regras do arranjo com vocal:
+
+- **Substituição**: onde há voz, o instrumento que fazia o papel
+  dela (melodia FM + dobra/eco PSG da melodia) sai de cena — sem
+  dobrar a voz. Nos trechos instrumentais, a melodia FM volta.
+- **Bateria**: kick continua no **PCM1**; snare/tom/crash/clap
+  migram do PCM2 para o **noise** nos compassos com voz (vencendo
+  hat/ride no mesmo passo) e voltam ao PCM2 onde não há voz.
+- **Mapa vocal por compasso**: compasso conta como "com vocal"
+  se o RMS da voz separada for ≥ `--vocal-limiar` (padrão 0,35)
+  do compasso mais forte, com piso absoluto contra ruído. Mapa,
+  remoções, migrações e tamanhos ficam em `auditoria.json`
+  (chave `vocal`) e no terminal.
+- **Mix**: a banda é rebaixada um pouco (FM/PSG/noise/bateria)
+  para a voz sentar na frente; a voz passa por compressão suave
+  e saturação para inteligibilidade no PCM.
+- Só no perfil **DualPCM** e só com `--mp3` guia. No PCM mono a
+  voz tomaria o único PCM e a bateria inteira cairia para o
+  noise; no SMPS não há sample de voz — nesses perfis o programa
+  para com erro claro. **Desligado por padrão**: sem `--vocal`, o
+  resultado é bit a bit o mesmo de antes.
+
+Requisitos: `pip install -r requirements-vocal.txt`
+(`audio-separator[cpu]`; pesado, traz PyTorch e baixa o modelo de
+~913 MB na primeira execução). Em CPU a separação leva **minutos
+por música**; o stem fica em **cache por hash do guia + modelo**
+(`~/.cache/mid2md/vocal/`, ou `$MID2MD_VOCAL_CACHE`) e rodar de
+novo a mesma música não separa outra vez. Sem o separador
+instalado, o programa para com o comando exato de instalação, sem
+gerar arquivo falso.
+
+Limites honestos: 13.750 Hz é o teto do DualPCM — o corpo da voz
+fica, o brilho e a sibilância acima de ~6,9 kHz são cortados
+(lo-fi de chip, reconhecível e com charme, não é a gravação). O
+sample vocal da música inteira tem **megabytes**: cabe em
+`.vgm`/demonstração, não numa ROM de época; para jogo, o caminho
+é frase curta cantada. E os **direitos da voz extraída são de
+quem a gravou** — uso privado/estudo; publicar é decisão e risco
+de quem publica.
 
 **Sem MIDI (transcrição):** passe o áudio como entrada.
 
@@ -286,7 +993,7 @@ Furnace/DefleMask, VGM) — não existe patch universal, porque a
 inserção numa ROM específica depende do disassembly/espaço daquele
 jogo. O MID2MD gera o arquivo importável de cada família + o guia.
 
-## Vários MIDIs da mesma música
+### Vários MIDIs da mesma música
 
 Passe dois ou mais `.mid` (posicionais ou repetindo `--midi`).
 **Com `--mp3`, vale o modo estrito** (acima): uma fonte principal
@@ -318,7 +1025,7 @@ mal (confira offset/confiança/duração em `fontes.json`); o guia MP3
 ajuda a escolher, não garante timbre 1:1. Nos lançadores, arraste
 vários arquivos de uma vez (`.mid`s e, se quiser, um `.mp3` guia).
 
-## Arquitetura em camadas
+### Arquitetura em camadas
 
 1. **Parser MIDI próprio** — formatos 0/1, *running status*, note
    on/off, program change + bancos (GM/XG), CC7 volume, CC11
@@ -379,7 +1086,7 @@ vários arquivos de uma vez (`.mid`s e, se quiser, um `.mp3` guia).
      mesmas notas (macros SMPS2ASM), pronto p/ montar com
      `SonicDriverVer` 1/2/3/5 conforme o jogo/driver alvo.
 
-## Tradução de instrumentos (GM/XG → Mega Drive)
+### Tradução de instrumentos (GM/XG → Mega Drive)
 
 Nenhum instrumento cai em patch genérico errado nem some sem
 registro: a auditoria traz `instrumentos_traducao` (programa, nome
@@ -424,7 +1131,7 @@ mesmo registro da melodia perde volume; pad/cordas/coro mais de
 uma oitava acima descem uma oitava (registrado em `mix` na
 auditoria).
 
-## Tradução de bateria (GM 27–87 → Mega Drive)
+### Tradução de bateria (GM 27–87 → Mega Drive)
 
 Distribuição fixa e musical, sem descarte silencioso — toda nota
 de percussão vira um tipo com destino; conflito no mesmo passo
@@ -470,7 +1177,7 @@ inventado. Limite: detecção por envelope em mix densa é
 aproximada (baixo e kick se confundem na banda grave).
 
 
-## Auditoria (`auditoria.json` / `auditoria-smps.json`)
+### Auditoria (`auditoria.json` / `auditoria-smps.json`)
 
 Notas de entrada/mantidas/descartadas por motivo, função e canal
 alvo; canais classificados com o porquê; erro de quantização para a
@@ -482,7 +1189,7 @@ vozes, bytes por canal e **validação estrutural do `.bin`** (parser
 próprio relê header/ponteiros/streams e confere notas e durações
 por canal contra o arranjo).
 
-## Exemplo
+### Exemplo
 
 `exemplos/vidro-e-sol.mid` é um tema original curto (melodia,
 harmonia, baixo e bateria GM). Rode:
@@ -494,7 +1201,7 @@ python3 mid2md.py exemplos/vidro-e-sol.mid -o saida
 e compare com `exemplos/vidro-e-sol-md.mp3` /
 `exemplos/vidro-e-sol-md.fur` já gerados.
 
-## Build multiplataforma
+### Build multiplataforma
 
 - **Zipapp** (arquivo único, precisa de Python 3):
   ```sh
@@ -518,7 +1225,7 @@ e compare com `exemplos/vidro-e-sol-md.mp3` /
   (manual via *workflow_dispatch* ou em tag `v*`, que também anexa
   os executáveis à release), com smoke test SMPS em cada SO.
 
-## Limites honestos
+### Limites honestos
 
 - **Timbre FM é aproximação**, não reprodução 1:1 do instrumento
   GM/XG. Notas/ritmo/estrutura são fiéis dentro da polifonia do
@@ -537,7 +1244,7 @@ e compare com `exemplos/vidro-e-sol-md.mp3` /
 - Músicas muito longas: DualPCM tem limite de 256 orders/patterns
   por canal do formato `.fur` (erro claro se estourar).
 
-## Próximos passos
+### Próximos passos
 
 1. Testar o `.asm` SMPS montado numa disassembly Sonic 1 (emulador)
    e ajustar o que o ouvido apontar.

@@ -35,6 +35,9 @@ se estiverem instalados (detecção por SO, flags --furnace/--ffmpeg).
 Uso:
     python3 mid2md.py <entrada.mid> -o <dir_saida> [--driver dualpcm|smps]
     python3 mid2md.py <entrada.mid> --mp3 <guia.mp3> -o <dir_saida> [--mp3-mix]
+    python3 mid2md.py <entrada.mid> --mp3 <guia.mp3> --vocal -o <dir_saida>
+    (opcional: voz do guia separada com Mel-Band Roformer tocando no
+    PCM2 do DualPCM, substituindo a melodia FM onde há vocal)
     python3 mid2md.py <entrada.mp3> -o <dir_saida> [--separar]
     (áudio sem MIDI é transcrito com o Basic Pitch, se instalado;
     exports de áudio: .wav + .mp3 + .flac nos dois perfis)
@@ -42,7 +45,7 @@ Uso:
 Só biblioteca padrão do Python 3 (sem pip). Os samples de bateria
 (kick/snare/tom, unsigned 8-bit a 11250 Hz) vêm do soundfont
 TheRealCounterGM, de Andrew Lima, extraídos pelo mesmo caminho já
-validado em projeto anterior e
+validado em projeto anterior do autor e
 embutidos em base64 para a CLI não depender de numpy/SF2.
 
 Crédito público: Andrew Lima. Nada é publicado por esta ferramenta.
@@ -51,6 +54,7 @@ import argparse
 import array
 import base64
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -67,6 +71,7 @@ from collections import Counter, defaultdict
 AUTOR = 'Andrew Lima'
 SISTEMA = 'Sega Genesis/Mega Drive (DualPCM)'
 SR_DAC = 11250
+SR_VOCAL = 13750  # taxa de cada canal PCM do DualPCM (13.750 Hz)
 # kick, snare, tom (TheRealCounterGM) — ver docstring acima.
 DRUM_B64 = [
     'gH9zdHRsWVxqUkZKV0IgLj0pGhsrHxcaLCEhGBQTWR4LK58bVr4Xb0m+rW+8yYjLzs7V293f4+Xl4+zp7PDr9fH29Pf2+vf5+Pn6+Pv49/v48vnr5fXm5bfV6KCswoqnp5aYhIlsdHVicl9FX1RMTyY8SzExHzQxFiAiEhQVDhcMCAkHBgUEBQMEBAMCBQQDBQUFCAcHCQoKDAsMDQwNDQ4NDg8PEBEREhMTGSEaJzAtPDNSQFhrW2Nxg3qHlJKYlqextLW7yMDK09jT1Nrc397k6uby5uXy5uvp4vXs7O/p5urm5+Lg79vQ5NnV1NjRzdLIzc3DxsS8xsHAurzDuLC4t7Owsq+ura2hqa+ap6efoaOimJqcmpyWmJuWlpeWk46OjYmOjYqHgYeEfYWBfn59enx4cXd1dHdvcHFua2traW1samlqbGhqaGtoZ25rbWxrbWxvbW1zcG9ycm90dHR2c3R6fXVyf3x4fnp5f4F+eYSBfIGBf4CCg4KDhH+Ch3+AhoSCg4OAg4J/hoWDhoGDhoCEhoSEhYSEiIaDhYaFhYmJg4iKhoqKiIyOjI2Nj5CPkY+Sk5WWlJaXmJmZmpycnZ2foaCfo6Wipaekp6empqinpqeopqeopaWjpKOiop+hoJ2cnZuamJiXlpSUlJGRkI+OjYyNi4iJhoWFhISCgYB/gH18ent5eHh3dnRzdHRycnJwb25ubmtqa2pqaGloaGZmZ2ZlZmVlZGZjZmVlY2RmZWVlYmVkY2JiYmNiYWFgYWBgXmBfXl9eX19eXV1eXVxdXVxbWltcXFtbWltaWlpbW1xbXFtdXFtdXl9dXl9fYWBiY2RjZWZnaGlpa2ttbm5vcXJzc3V2dnd5eXp7fH5/gH+ChIWFhYeIiIqKi4qMjY2Oj4+PkJCRkJCRkZGRkpGRkpGRkJKRkZGPkJCQkJCQj46Oj4+Pjo6Ojo6Ojo2Ojo6OjY2MjI2NjIyNjIyMi4uMiouLioqKi4uKiYmKiYmJiYmJiYeIiIeIhoeFh4WFhYWFg4WEhIOEg4ODg4OCgoKCg4KCgoODgoODgoODg4ODg4OEgoODgoOCgoKCgYGAgYF/f359fn18fHt6enp5eHd4d3V2dnV0dHR0dHJzcnNycXFxcHBwcHBvb29ub25ubW1tbWxsbGxsbGtsa2tra2tra2tra2xrbGxtbG1tbm5tb29ucHBxcXJycnN0dHR1dXZ3d3h4eHp6enp7e3t8fH1+fn9+f4CAgYGDgoODhISFhoaHh4iIiYmJioqLi4uLi4yLi4uMjIyMi4yLi4uLjIuLi4uLiouKioqKi4qKi4mKiIqJiImJioiJiImJiYiIiYiJiYmJiIqJiYmJioiJiYqJioqJioqKioqJiYiJiImJiIiIh4eHh4aGhoWFhoSFhISDg4ODgoKCgoKBgYCAgICBgICAgYGAgYCBgIGBgYCAgICBgYCBgIGBgYGBgIGBgICAf3+Afn5+fn19fH18fHx7e3t7enp6enp6eXp5eHl4eXl5eXh4enl6enl6e3p7e3x7fHx8fH19fX1+fX1+fn5+fn5+fn5+fn59fX5+fn19fX19fHx8fHx8fHt7e3t7e3t7ent7ent6enp5enl5eXl5eXh4eHh4eHh4eHh4eHh5eXd4eXl4eHh6enp6e3t7fHx8fH19fX5+fn9+f3+AgIGAgYGCgYGCgoODg4ODhIODg4SDg4ODhISDg4SEhYWDhISDhISEhIWEhYWFhYWGhoaGhoeHiIeHiIeIiIiIiIeIiIiIiIiIiIiJiYiIiIiIh4eGhoeHhoaGhYWEhYWEhYSEg4SDgoOCgoKBgYKBgYCAgIB/f39/f39+fX5+fn59fX18fXx8fHx7e3x7e3t7e3t7e3t7fHt8fHx8fHx9fXx8fX1+fX5+fn5+fn9+fn5+fn5/f39/f39/f35+f39+fn5+fn5+fn59fn5+fX19fX18fHx9fXx8fHx8fHx7e3t7e3t7e3p6enp6enl6eXl5eXl5eXl5eXl5eXp5enl6ent7e3t8fHx8fHx9fX19fX59fX19fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5/f35/fn5+fn9/f35+f39/f39/f39/f39/f39/f39/gIB/gICAgICAgH+AgICAgICAgICAgICBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYKCgoKCgoKCgYGCgoGBgoKDgoKCgoOCgoODg4OCgoOCgYKCgYGBgICBgYCAgH9/gH9/f35+fn59fn19fX19fX19fX19fX19fX19fX19fX19fX19fX1+fn5+fn5+fn5+f39/f39/f39/f39/f39/gH9/f39/f39/f39/f39/f39/f39/gH9/gH9/gICAgICAgICAgICAgICAgICAgIB/gICAgH9/f39/f39/f39+f39/fn5+fn5+fn5+fn5+fn5+fX5+fn5+fn5+fn5+fn5+fn5/fn5/f35/f35+f39/f3+Af39/f4CAgIB/f4CAf39/f39/f39/f35/f39/f39/f35+fn5+fn5/fn9/f39/f39/f39/f39/gH+AgICAgICAgICAgICAgICBgYCAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA',
@@ -305,7 +310,7 @@ def parse_midi(path):
 # ---------------------------------------------------------------------
 # (algoritmo, feedback, [(dt, mult, tl, ar, dr, d2r, sl, rr) op1..op4])
 # TL menor = mais alto. Base reaproveitada dos patches já validados
-# de escritor DualPCM anterior; famílias novas criadas aqui:
+# de escritor .fur anterior do autor; famílias novas criadas aqui:
 # piano, e-piano, órgão, guitarra limpa, brass, reed/sax, flauta,
 # sino, coro.
 PATCHES = {
@@ -345,7 +350,7 @@ PATCHES = {
                     (1, 5, 30, 31, 12, 9, 6, 8), (1, 1, 12, 31, 10, 7, 5, 8)]),
     'coro': (6, 1, [(1, 1, 26, 14, 6, 1, 0, 7), (1, 1, 24, 14, 6, 1, 0, 7),
                     (5, 2, 32, 12, 6, 1, 0, 7), (5, 3, 34, 12, 6, 1, 0, 7)]),
-    # subfamílias (todos os
+    # subfamílias (pedido de uso real: todos os
     # instrumentos bem traduzidos, nenhum patch genérico errado)
     'cravo': (4, 2, [(1, 1, 16, 31, 18, 12, 6, 8), (1, 1, 6, 31, 16, 10, 5, 8),
                      (2, 2, 24, 31, 18, 12, 6, 8), (1, 1, 10, 31, 16, 10, 5, 8)]),
@@ -1288,10 +1293,10 @@ def _ins_psg(name, vol_seq):
     return b'INS2' + struct.pack('<I', len(body)) + body
 
 
-def _sample_block(name, u8):
+def _sample_block(name, u8, srate=SR_DAC):
     s8 = bytes((b - 128) & 0xFF for b in u8)
     body = (name.encode() + b'\0'
-            + struct.pack('<III', len(s8), SR_DAC, SR_DAC)
+            + struct.pack('<III', len(s8), srate, srate)
             + bytes([8, 0, 0, 0])
             + struct.pack('<ii', -1, -1)
             + b'\0' * 16 + s8)
@@ -1352,7 +1357,7 @@ def _pattern_block(channel, index, rows):
 # no FM/PCM, ~2 dB no PSG; medido 27/12/2026 renderizando notas
 # isoladas). Mapear velocity linear p/ 18-127 jogava nota suave e
 # bateria 10-40 dB abaixo do teto — foi por isso que a bateria da
-# bateria sumiu na mix (kick pico -21 dBFS, noise -70 dBFS).
+# a bateria de uma balada lenta sumiu (kick pico -21 dBFS, noise RMS -70 dBFS).
 # Agora cada função tem uma base alta e a velocity só modula
 # ±~13 dB em volta dela, com piso audível.
 VOL_BASE_FM = {'melodia': 124, 'baixo': 114, 'contramelodia': 112,
@@ -1483,7 +1488,7 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
     if ajustes:
         mix_info['ajustes_refinamento'] = {
             k: v for k, v in ajustes.items()
-            if k not in ('pan_por_canal_fonte',)}
+            if k not in ('pan_por_canal_fonte', 'vocal')}
         if pan_canal:
             mix_info['ajustes_refinamento']['pan_por_canal_fonte'] = {
                 str(k): v for k, v in sorted(pan_canal.items())}
@@ -1681,8 +1686,36 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
                     linhas[noise_idx][passo] = (
                         134, ins_psg('hat_aberto'), 14)
                     mix_info['reforco_pcm']['snare_noise'] += 1
+    # vocal opcional no PCM2 (--vocal): um sample por compasso com
+    # voz, disparado no início do compasso na nota 108 (taxa nativa
+    # de 13.750 Hz do DualPCM, calibrado renderizando a prova).
+    # A melodia FM já foi substituída antes, em _aplicar_vocal.
+    vocal = ajustes.get('vocal') or {}
+    vocal_blocks = []
+    mix_info['vocal_notas'] = 0
+    if vocal.get('chunks'):
+        canal_vocal = int(vocal.get('canal', 6))
+        steps_compasso = int(vocal['steps_compasso'])
+        for compasso in sorted(vocal['chunks']):
+            passo = compasso * steps_compasso
+            if passo >= total_steps:
+                continue
+            ins = len(instrumentos)
+            instrumentos.append(_ins_sample(
+                'Vocal PCM2 compasso %d' % (compasso + 1),
+                len(samples) + len(vocal_blocks)))
+            vocal_blocks.append(_sample_block(
+                'vocal%d' % (compasso + 1),
+                vocal['chunks'][compasso], srate=SR_VOCAL))
+            linhas[canal_vocal][passo] = (108, ins, 127)
+            fim = passo + steps_compasso
+            if fim < total_steps and \
+                    fim not in linhas[canal_vocal]:
+                linhas[canal_vocal][fim] = (180, ins, None)
+            mix_info['vocal_notas'] += 1
     sample_blocks = [_sample_block(n, s) for n, s in
                      zip(['kick', 'snare', 'tom'], samples)]
+    sample_blocks += vocal_blocks
     return linhas, instrumentos, sample_blocks, mix_info
 
 
@@ -1855,7 +1888,8 @@ def _candidatos_furnace():
     if sistema == 'Darwin':
         return ['/Applications/Furnace.app/Contents/MacOS/Furnace',
                 os.path.expanduser('~/Applications/Furnace.app/Contents/MacOS/Furnace')]
-    return ['/usr/local/bin/furnace', '/opt/furnace/furnace']
+    return [os.path.expanduser('~/workspace/tools/furnace/furnace'),
+            '/usr/local/bin/furnace', '/opt/furnace/furnace']
 
 
 def _achar_ferramenta(nome, flag=None, env=None, candidatos=()):
@@ -3251,6 +3285,358 @@ def _separar_demucs(audio, dir_tmp):
     return stems
 
 
+# ---------------------------------------------------------------------
+# Vocal opcional no DualPCM (--vocal): separa a voz do MP3 guia com
+# Mel-Band Roformer (audio-separator/UVR), toca a voz de verdade no
+# PCM2 a 13.750 Hz em chunks por compasso, substituindo o instrumento
+# que fazia o papel da voz (melodia FM + dobra/eco PSG) onde há vocal
+# e devolvendo a melodia nos trechos instrumentais. Kick fica no
+# PCM1; snare/tom/crash/clap migram p/ o noise nos compassos com voz
+# e voltam ao PCM2 onde não há voz. Receita provada ouvindo o trecho
+# do refrão (vazamento bem menor que extração por canal central).
+# Desligado por padrão; sem --vocal nada muda.
+# ---------------------------------------------------------------------
+
+MODELO_VOCAL_PADRAO = 'vocals_mel_band_roformer.ckpt'
+
+
+def _instrucoes_vocal():
+    sistema = platform.system()
+    cmd = ('py -m pip install "audio-separator[cpu]"'
+           if sistema == 'Windows'
+           else "python3 -m pip install 'audio-separator[cpu]'")
+    return (
+        '--vocal separa a voz do guia com Mel-Band Roformer '
+        '(audio-separator/UVR), que não está instalado.\n'
+        'Instale uma vez (pesado: PyTorch + modelo de ~913 MB '
+        'baixado na primeira execução; em CPU a separação leva '
+        'minutos por música):\n'
+        '    %s\n'
+        'Depois rode o mesmo comando de novo. Alternativas: '
+        '--vocal-stem voz.wav se você já tem a voz separada, ou '
+        'rode sem --vocal (a melodia FM faz o papel da voz).' % cmd)
+
+
+def _achar_audio_separator():
+    """Devolve caminho do executável audio-separator ou None."""
+    env = os.environ.get('MID2MD_AUDIO_SEPARATOR')
+    if env and os.path.exists(env):
+        return env
+    exe = (shutil.which('audio-separator')
+           or shutil.which('audio-separator.exe'))
+    if exe:
+        return exe
+    aqui = os.path.dirname(os.path.abspath(__file__))
+    bases = [aqui, os.path.dirname(aqui), os.getcwd()]
+    for base in bases:
+        for venv in ('.venv-vocal', '.venv-mp3'):
+            for sub in (os.path.join(venv, 'bin', 'audio-separator'),
+                        os.path.join(venv, 'Scripts',
+                                     'audio-separator.exe')):
+                cand = os.path.join(base, sub)
+                if os.path.exists(cand):
+                    return cand
+    return None
+
+
+def _vocal_cache_dir():
+    env = os.environ.get('MID2MD_VOCAL_CACHE')
+    if env:
+        return env
+    if platform.system() == 'Windows':
+        base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+        return os.path.join(base, 'mid2md', 'vocal')
+    return os.path.join(os.path.expanduser('~'), '.cache',
+                        'mid2md', 'vocal')
+
+
+def _hash_arquivo(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for bloco in iter(lambda: f.read(1 << 20), b''):
+            h.update(bloco)
+    return h.hexdigest()[:16]
+
+
+def _caminho_cache_vocal(guia, modelo):
+    stem = os.path.splitext(os.path.basename(guia))[0]
+    modelo_stem = os.path.splitext(os.path.basename(modelo))[0]
+    return os.path.join(
+        _vocal_cache_dir(),
+        '%s-%s-%s-vocals.wav' % (stem, _hash_arquivo(guia),
+                                 modelo_stem))
+
+
+def _separar_vocal(guia, modelo):
+    """Guia -> (caminho do stem vocal, veio_do_cache).
+
+    Cache por hash do guia + modelo: separar de novo a mesma música
+    com o mesmo modelo não repete a inferência longa."""
+    cache = _caminho_cache_vocal(guia, modelo)
+    if os.path.exists(cache) and os.path.getsize(cache) > 0:
+        return cache, True
+    exe = _achar_audio_separator()
+    if not exe:
+        raise ErroUso(_instrucoes_vocal())
+    import tempfile
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    print('Vocal: separando a voz do guia com Mel-Band Roformer '
+          '(pode levar minutos em CPU; fica em cache p/ as '
+          'próximas execuções)...')
+    with tempfile.TemporaryDirectory(prefix='mid2md-vocal-') as tmp:
+        cmd = [exe, os.path.abspath(guia),
+               '--model_filename', os.path.basename(modelo),
+               '--output_dir', tmp, '--output_format', 'WAV']
+        if os.path.exists(modelo):
+            cmd += ['--model_file_dir',
+                    os.path.dirname(os.path.abspath(modelo))]
+        r = subprocess.run(cmd, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True)
+        stems = [os.path.join(tmp, f) for f in os.listdir(tmp)
+                 if '(vocals)' in f.lower()
+                 and f.lower().endswith('.wav')]
+        if r.returncode != 0 or not stems:
+            raise ErroUso(
+                'a separação vocal (audio-separator) falhou:\n%s'
+                % (r.stderr or r.stdout or '')[-1500:])
+        shutil.copyfile(max(stems, key=os.path.getmtime), cache)
+    return cache, False
+
+
+def _ler_vocal_pcm(path, ffmpeg=None):
+    """Stem vocal -> amostras mono float já a 13.750 Hz.
+
+    Com ffmpeg, o resample é dele (qualidade melhor); sem ffmpeg,
+    lê o .wav com a stdlib e reamostra por interpolação linear com
+    passa-baixa simples antes de decimar."""
+    ffmpeg_bin = _achar_ferramenta('ffmpeg', ffmpeg, 'FFMPEG_BIN')
+    if ffmpeg_bin:
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix='.wav',
+                                   prefix='mid2md-vocal-')
+        os.close(fd)
+        try:
+            _rodar([ffmpeg_bin, '-y', '-loglevel', 'error',
+                    '-i', path, '-ac', '1', '-ar', str(SR_VOCAL),
+                    '-codec:a', 'pcm_s16le', tmp])
+            amostras, sr = _ler_wav_mono(tmp)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        if sr == SR_VOCAL and amostras:
+            return amostras
+    amostras, sr = _ler_wav_mono(path)
+    if sr == SR_VOCAL:
+        return amostras
+    if sr > SR_VOCAL:  # anti-alias simples antes de decimar
+        a = 1.0 - math.exp(-2 * math.pi * (SR_VOCAL / 2) / sr)
+        lp = 0.0
+        filtradas = []
+        for x in amostras:
+            lp += a * (x - lp)
+            filtradas.append(lp)
+        amostras = filtradas
+    n_saida = int(len(amostras) * SR_VOCAL / sr)
+    saida = []
+    for i in range(n_saida):
+        pos = i * sr / SR_VOCAL
+        j = int(pos)
+        frac = pos - j
+        x0 = amostras[j]
+        x1 = amostras[j + 1] if j + 1 < len(amostras) else x0
+        saida.append(x0 + (x1 - x0) * frac)
+    return saida
+
+
+def _preparar_vocal(guia, modelo, stem_pronto, midi, offset_seg,
+                    n_compassos, limiar_rel, ffmpeg=None):
+    """Separa (ou reaproveita) a voz e monta chunks por compasso.
+
+    Devolve (chunks {compasso: bytes u8}, info). Compasso c do
+    arranjo lê a voz do guia em offset_seg + c * seg_compasso
+    (mesmo alinhamento do modo estrito). Mapa vocal: RMS do
+    compasso >= limiar_rel * maior RMS e acima de um piso absoluto
+    (guia instrumental não vira "vocal" de ruído)."""
+    if stem_pronto:
+        if not os.path.exists(stem_pronto):
+            raise ErroUso('--vocal-stem não encontrado: %s'
+                          % stem_pronto)
+        stem_path, do_cache, metodo = (
+            stem_pronto, False, 'stem fornecido (--vocal-stem)')
+    else:
+        stem_path, do_cache = _separar_vocal(guia, modelo)
+        metodo = ('Mel-Band Roformer (%s) via audio-separator'
+                  % os.path.basename(modelo))
+    amostras = _ler_vocal_pcm(stem_path, ffmpeg=ffmpeg)
+    if not amostras:
+        raise ErroUso('stem vocal vazio ou ilegível: %s' % stem_path)
+    num, den = midi['time_sig']
+    seg_compasso = num * 4.0 / den * 60.0 / midi['bpm']
+    amostras_compasso = int(round(seg_compasso * SR_VOCAL))
+    rms_compassos = []
+    for c in range(n_compassos):
+        ini = int(round((offset_seg + c * seg_compasso) * SR_VOCAL))
+        trecho = amostras[max(0, ini):ini + amostras_compasso] \
+            if ini >= 0 else []
+        rms = (math.sqrt(sum(x * x for x in trecho) / len(trecho))
+               if trecho else 0.0)
+        rms_compassos.append(rms)
+    maior = max(rms_compassos) if rms_compassos else 0.0
+    limiar = max(0.008, limiar_rel * maior)
+    com_vocal = [c for c, r in enumerate(rms_compassos) if r >= limiar]
+    if not com_vocal:
+        raise ErroUso(
+            '--vocal não achou voz no guia (maior RMS por compasso '
+            '%.4f, limiar %.4f). Confira se o guia é a música com '
+            'vocal, ou baixe --vocal-limiar.' % (maior, limiar))
+    # compressão suave + saturação (receita da prova: inteligibilidade
+    # no PCM de 13.750 Hz sem estourar), normaliza p/ 0.95
+    v = list(amostras)
+    janela = max(1, int(0.05 * SR_VOCAL))
+    for i in range(0, len(v), janela):
+        trecho = v[i:i + janela]
+        rms = math.sqrt(sum(x * x for x in trecho)
+                        / len(trecho)) + 1e-6
+        ganho = min(4.0, max(0.5, 0.22 / rms)) if rms > 0.01 else 1.0
+        if ganho != 1.0:
+            v[i:i + janela] = [x * ganho for x in trecho]
+    norm = math.tanh(2.8)
+    v = [math.tanh(2.8 * x) / norm for x in v]
+    pico = max(abs(x) for x in v) or 1.0
+    escala = 0.95 / pico
+    chunks = {}
+    fade = max(1, int(0.005 * SR_VOCAL))
+    for c in com_vocal:
+        ini = int(round((offset_seg + c * seg_compasso) * SR_VOCAL))
+        trecho = v[max(0, ini):ini + amostras_compasso] \
+            if ini >= 0 else []
+        if ini < 0:
+            trecho = [0.0] * min(amostras_compasso, -ini) + trecho
+        trecho = trecho + [0.0] * (amostras_compasso - len(trecho))
+        dados = bytearray(amostras_compasso)
+        for i, x in enumerate(trecho):
+            g = 1.0
+            if i < fade:
+                g = i / fade
+            elif i >= amostras_compasso - fade:
+                g = (amostras_compasso - 1 - i) / fade
+            dados[i] = max(0, min(255, round(
+                128 + 127 * x * escala * g)))
+        chunks[c] = bytes(dados)
+    info = dict(
+        aplicado=True, metodo=metodo,
+        modelo=os.path.basename(modelo) if not stem_pronto else None,
+        stem_do_cache=bool(do_cache),
+        limiar_relativo=limiar_rel,
+        limiar_rms=round(limiar, 4),
+        compassos_total=n_compassos,
+        compassos_com_vocal=[c + 1 for c in com_vocal],
+        compassos_sem_vocal=[c + 1 for c in range(n_compassos)
+                             if c not in chunks],
+        rms_vocal_por_compasso=[round(r, 4) for r in rms_compassos],
+        sample_vocal_bytes=sum(len(d) for d in chunks.values()),
+        taxa_hz=SR_VOCAL, canal='PCM2',
+        limites=[
+            'voz a 13.750 Hz (DualPCM): corpo presente, brilho e '
+            'sibilância acima de ~6,9 kHz cortados — lo-fi de chip',
+            'sample vocal da música inteira tem megabytes: cabe em '
+            '.vgm/demonstração, não em ROM de época; p/ jogo, frase '
+            'curta cantada é o caminho',
+            'direitos da voz extraída são de quem a gravou: uso '
+            'privado/estudo, publicar é decisão e risco do usuário'])
+    return chunks, info
+
+
+def _aplicar_vocal(colocadas, hits, chunks, steps_compasso,
+                   perfil='dualpcm'):
+    """Substitui a melodia pela voz e migra a bateria do PCM2.
+
+    Onde há vocal: melodia FM e dobra de melodia PSG saem (a voz de
+    verdade assume o papel dela, sem dobrar); snare/tom/crash/clap
+    do PCM2 migram p/ o noise, vencendo hat/ride no mesmo passo.
+    Onde não há vocal: nada muda (melodia volta, snare no PCM2)."""
+    prof = PERFIS[perfil]
+    noise_idx = prof['noise_idx']
+    compassos_vocal = set(chunks)
+    removidas = truncadas = dobras_removidas = 0
+    novas_colocadas = []
+    for c in colocadas:
+        comp_ini = c['start_step'] // steps_compasso
+        comp_fim = (c['end_step'] - 1) // steps_compasso
+        eh_dobra = (c.get('preenchimento') or {}).get('tipo') == \
+            'dobra_melodia_psg2'
+        if c['funcao'] != 'melodia' and not eh_dobra:
+            novas_colocadas.append(c)
+            continue
+        if not any(comp in compassos_vocal
+                   for comp in range(comp_ini, comp_fim + 1)):
+            novas_colocadas.append(c)
+            continue
+        if eh_dobra:
+            dobras_removidas += 1
+            continue
+        if comp_ini in compassos_vocal:
+            removidas += 1
+            continue
+        # começou em compasso instrumental e invade o vocal: trunca
+        primeiro_vocal = min(comp for comp in compassos_vocal
+                             if comp_ini < comp <= comp_fim)
+        c = dict(c, end_step=primeiro_vocal * steps_compasso)
+        if c['end_step'] > c['start_step']:
+            truncadas += 1
+            novas_colocadas.append(c)
+        else:
+            removidas += 1
+    # bateria: PCM2 (alvo 6) -> noise nos compassos com vocal
+    prioridade = {'snare': 95, 'crash': 90, 'clap': 85, 'tom': 75,
+                  'hat_aberto': 70, 'hat_fechado': 65, 'ride': 60,
+                  'perc_noise': 50, 'perc': 45, 'kick': 100}
+    por_chave = {}
+    migrados = sobre_hat = descartados = 0
+    for alvo, passo, n, tipo in hits:
+        if alvo == 6 and passo // steps_compasso in compassos_vocal:
+            alvo = noise_idx
+            migrados += 1
+            chave = (alvo, passo)
+            if chave in por_chave:
+                outro_tipo = por_chave[chave][3]
+                if prioridade.get(tipo, 0) > \
+                        prioridade.get(outro_tipo, 0):
+                    if outro_tipo in ('hat_fechado', 'hat_aberto',
+                                      'ride'):
+                        sobre_hat += 1
+                    por_chave[chave] = (alvo, passo, n, tipo)
+                descartados += 1
+                continue
+            por_chave[chave] = (alvo, passo, n, tipo)
+        else:
+            chave = (alvo, passo)
+            if chave in por_chave:
+                # hit migrado já ocupou o noise neste passo: a
+                # prioridade decide (snare vence hat/ride)
+                outro_tipo = por_chave[chave][3]
+                if prioridade.get(tipo, 0) > \
+                        prioridade.get(outro_tipo, 0):
+                    por_chave[chave] = (alvo, passo, n, tipo)
+                elif tipo in ('hat_fechado', 'hat_aberto', 'ride'):
+                    sobre_hat += 1
+                descartados += 1
+                continue
+            por_chave[chave] = (alvo, passo, n, tipo)
+    novos_hits = [por_chave[k] for k in sorted(por_chave)]
+    info = dict(
+        notas_melodia_fm_removidas=removidas,
+        notas_melodia_fm_truncadas=truncadas,
+        dobras_melodia_psg_removidas=dobras_removidas,
+        bateria_migrada_pcm2_para_noise=migrados,
+        bateria_sobre_hat_ride=sobre_hat,
+        bateria_descartada_conflito_noise=descartados,
+        bateria_destino='kick no PCM1; snare/tom/crash/clap no '
+                        'noise onde há vocal e no PCM2 onde não há; '
+                        'vocal no PCM2')
+    return novas_colocadas, novos_hits, info
+
+
 def _tick_para_seg(midi, tick):
     seg = 0.0
     eventos = midi['tempo_events']
@@ -3736,7 +4122,7 @@ def selecionar_fontes(caminhos, guia=None, bpm_override=None):
 # ---------------------------------------------------------------------
 # 10. Modo estrito ao MP3 (--estrito-mp3)
 # ---------------------------------------------------------------------
-# Feedback real de teste: unir harmonia de
+# Feedback de ouvido real: unir harmonia de
 # vários MIDIs sem prova de compatibilidade gerou melodia que não
 # encaixava com acordes/baixo. O modo estrito mede cada fonte contra
 # o MP3 (croma + onsets, busca de offset/transposição/escala de
@@ -4262,7 +4648,7 @@ def selecionar_estrito(caminhos, guia_path, ffmpeg=None,
 # ---------------------------------------------------------------------
 # 11. Refinamento contra o guia (ciclo guiado por medição)
 # ---------------------------------------------------------------------
-# Refinamento contra o guia:
+# Pedido de uso real, após aprovar a versão anterior:
 # "aprimore e aperfeiçoe o MID2MD para gerar uma versão mais
 # perfeita ao MP3 base". Refinamento é genérico (vale p/ qualquer
 # música com guia no modo estrito, padrão ligado; --sem-refinar
@@ -5292,7 +5678,32 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
              nome_base=None, origem=None, entradas_extra=(),
              bpm_override=None, estrito_mp3=False,
              sem_bateria_guia=False, refinar=None,
-             preencher=True, reforco_pcm=True):
+             preencher=True, reforco_pcm=True,
+             vocal=False, vocal_modelo=None, vocal_limiar=0.35,
+             vocal_stem=None):
+    if vocal or vocal_stem:
+        if not mp3_guia:
+            raise ErroUso('--vocal exige o guia com a voz: '
+                          '--mp3 guia.mp3 --vocal')
+        if driver != 'dualpcm':
+            raise ErroUso(
+                '--vocal só no perfil DualPCM (a voz ocupa o PCM2 '
+                'e o kick fica no PCM1). No PCM mono a voz tomaria '
+                'o único PCM e a bateria inteira cairia p/ o '
+                'noise; no SMPS não há sample de voz. Rode com '
+                '--driver dualpcm ou sem --vocal.')
+        if not 0.0 < vocal_limiar <= 1.0:
+            raise ErroUso('--vocal-limiar deve ficar entre 0 e 1 '
+                          '(fração do compasso vocal mais forte; '
+                          'padrão 0.35).')
+        if not vocal_stem and mp3_guia and os.path.exists(mp3_guia):
+            # falha cedo, antes do arranjo: sem cache e sem
+            # separador, não há voz p/ tocar
+            cache = _caminho_cache_vocal(
+                mp3_guia, vocal_modelo or MODELO_VOCAL_PADRAO)
+            if not os.path.exists(cache) and \
+                    not _achar_audio_separator():
+                raise ErroUso(_instrucoes_vocal())
     os.makedirs(dir_saida, exist_ok=True)
     fontes_info = None
     fontes_resumo = None
@@ -5436,7 +5847,8 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
                 'mais perto do MP3 medido em estrutura, '
                 'dinâmica, bateria e brilho; timbre FM continua '
                 'aproximação, não 1:1',
-                'vocal da gravação vira melodia FM, não voz',
+                'sem --vocal, o vocal da gravação vira melodia '
+                'FM; com --vocal, a voz separada toca no PCM2',
                 'trecho do guia sem prova de repetição não é '
                 'inventado (outro/aplausos ficam de fora)'])
     triade = completude_triade(midi, infos, colocadas)
@@ -5475,6 +5887,34 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
                        ocupacao_antes_pct=ocupacao_antes,
                        ocupacao_depois_pct=ocupacao_depois,
                        preenchimento=preenchimento_info)
+    # --- vocal opcional no PCM2 (--vocal): a voz do guia substitui
+    # a melodia FM onde canta; bateria do PCM2 migra p/ o noise
+    vocal_info = None
+    vocal_chunks = None
+    vocal_steps_compasso = None
+    if vocal or vocal_stem:
+        num_v, den_v = midi['time_sig']
+        vocal_steps_compasso = max(1, int(round(
+            num_v * 4.0 / den_v * 4)))
+        n_compassos_v = max(1, int(math.ceil(
+            max_step_fill / vocal_steps_compasso)))
+        vocal_chunks, vocal_info = _preparar_vocal(
+            mp3_guia, vocal_modelo or MODELO_VOCAL_PADRAO,
+            vocal_stem, midi, offset, n_compassos_v,
+            vocal_limiar, ffmpeg=ffmpeg)
+        colocadas, hits, aplicacao = _aplicar_vocal(
+            colocadas, hits, vocal_chunks, vocal_steps_compasso,
+            perfil=driver)
+        vocal_info.update(aplicacao)
+        vocal_info['mix'] = ('banda rebaixada (FM -8, PSG -2, '
+                             'noise -1, bateria PCM -6 na coluna) '
+                             'p/ a voz sentar na frente')
+        stats['notas_melodicas_mantidas'] = len(colocadas)
+        stats['mantidas_por_funcao'] = dict(Counter(
+            c['funcao'] for c in colocadas))
+        stats['notas_bateria_mantidas'] = len(hits)
+        stats['bateria_por_tipo'] = dict(
+            Counter(t for _, _, _, t in hits))
     if guia is not None:
         mix_info = dict(aplicado=False,
                         nota='sem --mp3-mix o guia é só relatório; '
@@ -5559,6 +5999,23 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
                       'Autor: %s.' % AUTOR)
     ajustes_finais = dict(ajustes_base)
     ajustes_finais['reforco_pcm'] = bool(reforco_pcm)
+    if vocal_chunks:
+        ajustes_finais['vocal'] = dict(
+            chunks=vocal_chunks,
+            steps_compasso=vocal_steps_compasso, canal=6)
+        vol_funcao_v = dict(ajustes_finais.get('vol_funcao') or {})
+        for funcao in VOL_BASE_FM:
+            vol_funcao_v[funcao] = vol_funcao_v.get(funcao, 0) - 8
+        ajustes_finais['vol_funcao'] = vol_funcao_v
+        ajustes_finais['vol_psg_delta'] = int(
+            ajustes_finais.get('vol_psg_delta', 0)) - 2
+        ajustes_finais['vol_noise_delta'] = int(
+            ajustes_finais.get('vol_noise_delta', 0)) - 1
+        ajustes_finais['vol_bateria_delta'] = int(
+            ajustes_finais.get('vol_bateria_delta', 0)) - 6
+        comentario += (' Vocal do guia no PCM2 (Mel-Band '
+                       'Roformer, 13.750 Hz) substituindo a '
+                       'melodia FM onde há voz.')
     # --- timbre/brilho iterativo contra o guia (DualPCM)
     if refinamento_info is not None and fazer_exports:
         furnace_bin = _achar_ferramenta(
@@ -5633,7 +6090,9 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
         refinamento=refinamento_info,
         canais_alvo=canais_info,
         notas_contadas_no_fur=contar_notas_fur(fur_path),
+        vocal=vocal_info,
         notas_esperadas_no_fur=(len(colocadas) + len(hits)
+                                + mix_info.get('vocal_notas', 0)
                                 + mix_info.get(
                                     'eco_melodia_notas', 0)
                                 + sum(v for k, v in mix_info.get(
@@ -5684,8 +6143,23 @@ def main(argv=None):
         prog='mid2md',
         description='MID2MD: arranja qualquer .mid para o Mega Drive '
                     '(DualPCM/Furnace ou SMPS Sonic 1). Aceita MP3 '
-                    'como guia junto do MIDI (--mp3) ou áudio sem '
-                    'MIDI (transcrição com Basic Pitch).')
+                    'como guia junto do MIDI (--mp3), vocais '
+                    'opcionais no PCM2 (--vocal) ou áudio sem MIDI '
+                    '(transcrição com Basic Pitch). / MID2MD '
+                    'arranges any .mid for the Mega Drive/Genesis '
+                    '(DualPCM/Furnace or Sonic 1 SMPS), optionally '
+                    'following an MP3 guide (--mp3), with optional '
+                    'vocals on PCM2 (--vocal), or transcribing '
+                    'audio without MIDI (Basic Pitch). Full '
+                    'documentation in English and Portuguese: '
+                    'README.md.',
+        epilog='Exemplos / examples:\n'
+               '  mid2md musica.mid -o saida\n'
+               '  mid2md musica.mid --mp3 guia.mp3 -o saida\n'
+               '  mid2md musica.mid --mp3 guia.mp3 --vocal -o saida\n'
+               '  mid2md musica.mid --driver smps -o saida\n'
+               '  mid2md musica.mp3 -o saida',
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('entrada', nargs='+',
                     help='arquivo(s) de entrada: um ou vários '
                          '.mid/.midi da mesma música (seleção por '
@@ -5722,7 +6196,7 @@ def main(argv=None):
                     help='desliga o modo estrito e volta à mistura '
                          'livre de fontes (NÃO recomendado: foi o '
                          'que gerou melodia fora dos acordes no '
-                         'teste real com 3 MIDIs + MP3)')
+                         'teste real com louvor)')
     ap.add_argument('--midi', action='append', default=[],
                     metavar='EXTRA',
                     help='MIDI extra da mesma música (pode repetir); '
@@ -5758,6 +6232,28 @@ def main(argv=None):
     ap.add_argument('--separar', action='store_true',
                     help='áudio sem MIDI: separa stems com Demucs '
                          'antes de transcrever (se instalado)')
+    ap.add_argument('--vocal', action='store_true',
+                    help='OPCIONAL: separa a voz do guia (--mp3) '
+                         'com Mel-Band Roformer e toca a voz de '
+                         'verdade no PCM2 do DualPCM, substituindo '
+                         'a melodia FM onde há vocal (kick no '
+                         'PCM1, snare no noise). Exige --mp3 e '
+                         '--driver dualpcm; requer audio-separator '
+                         '(ver requirements-vocal.txt). Desligado '
+                         'por padrão')
+    ap.add_argument('--vocal-modelo', default=None, metavar='MODELO',
+                    help='modelo Roformer do --vocal: nome no '
+                         'catálogo do audio-separator ou caminho '
+                         'de um .ckpt local (padrão: '
+                         'vocals_mel_band_roformer.ckpt)')
+    ap.add_argument('--vocal-limiar', type=float, default=0.35,
+                    metavar='FRACAO',
+                    help='compasso conta como "com vocal" se o '
+                         'RMS da voz for >= esta fração do compasso '
+                         'mais forte (padrão: 0.35)')
+    ap.add_argument('--vocal-stem', default=None, metavar='VOZ.WAV',
+                    help='usa esta voz já separada em vez de rodar '
+                         'o Roformer (implica --vocal)')
     ap.add_argument('--furnace', default=None,
                     help='caminho do executável do Furnace '
                          '(exports opcionais)')
@@ -5791,6 +6287,10 @@ def main(argv=None):
                 raise ErroUso('--mp3-mix precisa de MIDI + --mp3 '
                               'guia; com áudio sozinho não há mix '
                               'p/ ajustar.')
+            if args.vocal or args.vocal_stem:
+                raise ErroUso('--vocal precisa de MIDI + --mp3 '
+                              'guia (a voz vem do guia); com áudio '
+                              'sozinho, passe o .mid como entrada.')
             nome_base = os.path.splitext(
                 os.path.basename(entradas[0]))[0]
             entrada_midi, origem = transcrever_audio(
@@ -5825,6 +6325,18 @@ def main(argv=None):
                 raise ErroUso('--refinar exige o guia no modo '
                               'estrito: --mp3 guia.mp3 (sem '
                               '--sem-estrito)')
+            if (args.vocal or args.vocal_stem) and not args.mp3:
+                raise ErroUso('--vocal exige o guia com a voz: '
+                              '--mp3 guia.mp3 --vocal')
+            if (args.vocal or args.vocal_stem) and \
+                    args.driver != 'dualpcm':
+                raise ErroUso(
+                    '--vocal só no perfil DualPCM (voz no PCM2, '
+                    'kick no PCM1); com --driver %s rode sem '
+                    '--vocal.' % args.driver)
+            if args.vocal_stem and not os.path.exists(args.vocal_stem):
+                raise ErroUso('--vocal-stem não encontrado: %s'
+                              % args.vocal_stem)
         else:
             raise ErroUso(
                 'extensão não suportada: %s. Use .mid/.midi, ou '
@@ -5842,7 +6354,10 @@ def main(argv=None):
             refinar=(True if args.refinar
                      else False if args.sem_refinar else None),
             preencher=not args.sem_preencher,
-            reforco_pcm=not args.sem_reforco_pcm)
+            reforco_pcm=not args.sem_reforco_pcm,
+            vocal=args.vocal, vocal_modelo=args.vocal_modelo,
+            vocal_limiar=args.vocal_limiar,
+            vocal_stem=args.vocal_stem)
     except ErroUso as e:
         print('Erro: %s' % e, file=sys.stderr)
         return 2
@@ -5938,6 +6453,20 @@ def main(argv=None):
                  bg['inferidas_por_tipo'] or ''))
     for alerta in auditoria.get('alertas_presenca') or []:
         print('Presença (guia x arranjo): %s' % alerta)
+    if auditoria.get('vocal'):
+        v = auditoria['vocal']
+        print('Vocal no PCM2 (%s%s): %d/%d compassos com voz | '
+              'melodia FM removida: %d notas (+%d dobras PSG) | '
+              'bateria migrada p/ noise: %d hits | sample vocal: '
+              '%d bytes a %d Hz'
+              % (v['metodo'],
+                 ', stem do cache' if v['stem_do_cache'] else '',
+                 len(v['compassos_com_vocal']),
+                 v['compassos_total'],
+                 v['notas_melodia_fm_removidas'],
+                 v['dobras_melodia_psg_removidas'],
+                 v['bateria_migrada_pcm2_para_noise'],
+                 v['sample_vocal_bytes'], v['taxa_hz']))
     if auditoria.get('refinamento'):
         r = auditoria['refinamento']
         est = r['estrutura']
