@@ -428,16 +428,20 @@ the instrument keeps the patch's name in the `.fur`. Without a
 patch request, output is bit-for-bit identical to before.
 
 **DX7 conversion is a translation, not identity.** The DX7 has 6
-operators; the YM2612 has 4. MID2MD keeps the algorithm's
-carriers with the highest output level (up to 3) and fills the
-remaining slots with the strongest modulators, picks the closest
-YM2612 algorithm (1 carrier → alg 0, 2 → alg 4, 3 → alg 6,
-4 → alg 7), maps the 4-stage DX7 envelope onto AR/DR/D2R/SL/RR
-and carries feedback over directly. LFO, pitch EG and keyboard
-level scaling have no equivalent and are dropped. The result
-keeps the patch's character (an E.PIANO still sounds like an
-FM electric piano), but it is a 4-operator reading of a
-6-operator voice.
+operators; the YM2612 has 4. MID2MD preserves
+**modulator→carrier pairs** — the FM character lives in the pair
+(the E.PIANO 1's 14× tine is the OP2→OP1 pair) — scoring each
+pair by carrier level and modulator character (high ratio and a
+decaying attack envelope count more than level alone). Two pairs
+become YM alg 4, one pair plus two carriers alg 6, a
+single-carrier chain/branch alg 0/2, and additive alg 7.
+Modulator levels and feedback are rescaled for the YM2612 (its
+scale saturates well before the DX7's) and the 4-stage envelope
+is mapped onto AR/DR/D2R/SL/RR preserving high sustain and
+gradual decay. LFO, pitch EG and keyboard level scaling have no
+equivalent and are dropped. The result keeps the patch's
+character, but it is a 4-operator reading of a 6-operator
+voice: a third detuned pair, for example, does not fit.
 
 Where to get patches legally: your own synths' dumps, banks you
 bought or that are freely shared (for example the DX7 VRC banks
@@ -1167,15 +1171,20 @@ de conversão; o instrumento mantém o nome do patch no `.fur`.
 Sem pedido de patch, a saída é bit a bit idêntica à de antes.
 
 **A conversão DX7 é tradução, não identidade.** O DX7 tem 6
-operadores; o YM2612 tem 4. O MID2MD mantém os carriers do
-algoritmo com maior nível de saída (até 3) e completa as vagas
-com os moduladores mais fortes, escolhe o algoritmo YM2612 mais
-próximo (1 carrier → alg 0, 2 → alg 4, 3 → alg 6, 4 → alg 7),
-mapeia o envelope de 4 estágios do DX7 para AR/DR/D2R/SL/RR e
-leva o feedback direto. LFO, pitch EG e level scaling não têm
+operadores; o YM2612 tem 4. O MID2MD preserva **pares
+modulador→carrier** — é no par que mora o caráter FM (o tine de
+14× do E.PIANO 1 é o par OP2→OP1) — pontuando cada par por
+nível do carrier e caráter do modulador (razão alta e envelope
+de ataque que decai valem mais que nível sozinho). Dois pares
+viram YM alg 4, um par + dois carriers alg 6, cadeia/
+ramificação de um carrier alg 0/2 e aditivo alg 7. Níveis de
+modulador e feedback são reescalados para o YM2612 (a escala
+dele satura bem antes da do DX7) e o envelope de 4 estágios é
+mapeado para AR/DR/D2R/SL/RR preservando sustain alto e
+decaimento gradual. LFO, pitch EG e level scaling não têm
 equivalente e são descartados. O resultado mantém o caráter do
-patch (um E.PIANO continua soando como piano elétrico FM), mas é
-uma leitura de 4 operadores de uma voz de 6.
+patch, mas é uma leitura de 4 operadores de uma voz de 6: um
+terceiro par desafinado, por exemplo, não cabe.
 
 Onde conseguir patches legalmente: dumps dos seus synths, bancos
 comprados ou compartilhados livremente (por exemplo os bancos

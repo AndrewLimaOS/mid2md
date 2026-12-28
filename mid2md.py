@@ -419,19 +419,20 @@ def _clamp(v, lo, hi):
 # ------------------------------------------------------------------
 # DX7 SysEx: 6 operadores -> 4 (tradução, não identidade)
 # ------------------------------------------------------------------
-# Carriers típicos por algoritmo DX7 (1-32), p/ decidir o papel de
-# cada operador na redução. Aproximação documentada: nos algoritmos
-# de pilhas os carriers são os ops ímpares baixos; nos aditivos,
-# quase todos. O que decide a seleção final é nível + papel.
+# Carriers por algoritmo DX7 (1-32). A conversão preserva PARES
+# modulador->carrier: o caráter FM mora no par (ex.: o tine de
+# 14x do E.PIANO 1 é o par OP2->OP1; guardar só carriers + um
+# modulador qualquer apaga o ataque e sobra um timbre estranho).
 _DX7_CARRIERS = {
-    1: (1, 3), 2: (1, 3), 3: (1, 3), 4: (1, 3), 5: (1, 3, 5),
-    6: (1, 3, 5), 7: (1, 3), 8: (1, 3), 9: (1, 3), 10: (1, 3),
-    11: (1, 3), 12: (1, 3), 13: (1, 3), 14: (1, 3), 15: (1, 3),
-    16: (1,), 17: (1,), 18: (1,), 19: (1, 2, 3), 20: (1, 2, 3),
-    21: (1, 2, 3, 4), 22: (1, 2, 3, 4), 23: (1, 2, 3, 4),
-    24: (1, 2, 3, 4), 25: (1, 2, 3, 4, 5), 26: (1, 2, 3),
-    27: (1, 2, 3), 28: (1, 2, 3, 4), 29: (1, 2, 3, 4),
-    30: (1, 2, 3, 4), 31: (1, 2, 3, 4, 5), 32: (1, 2, 3, 4, 5, 6),
+    1: (1, 3), 2: (1, 3), 3: (1, 4), 4: (1, 4), 5: (1, 3, 5),
+    6: (1, 3, 5), 7: (1, 3), 8: (1, 3), 9: (1, 3), 10: (1, 4),
+    11: (1, 4), 12: (1, 3), 13: (1, 3), 14: (1, 3), 15: (1, 3),
+    16: (1,), 17: (1,), 18: (1,), 19: (1, 4, 5), 20: (1, 2, 4),
+    21: (1, 2, 4, 5), 22: (1, 3, 4, 5), 23: (1, 2, 4, 5),
+    24: (1, 2, 3, 4, 5), 25: (1, 2, 3, 4, 5), 26: (1, 2, 3),
+    27: (1, 2, 3), 28: (1, 3, 6), 29: (1, 2, 3, 5),
+    30: (1, 2, 3, 6), 31: (1, 2, 3, 4, 5),
+    32: (1, 2, 3, 4, 5, 6),
 }
 
 
@@ -516,20 +517,34 @@ def _dx7_unpacked_voice(b):
                 nome=nome or 'DX7')
 
 
-def _dx7_env(op, carrier, tl_ref):
-    """Envelope/nível DX7 (0-99) -> parâmetros YM2612."""
+def _dx7_env(op, carrier, tl_ref, n_car=3):
+    """Envelope/nível DX7 (0-99) -> parâmetros YM2612.
+
+    Escalas calibradas renderizando notas e medindo contra demo
+    de referência do E.PIANO 1: o TL de modulador antigo
+    ((99-out)*1,05) deixava modulador de corpo (out 93) com
+    TL 6, índice de modulação áspero demais no YM2612; a escala
+    nova tem piso e inclinação menor. Carrier compensa o nº de
+    carriers mantidos (2 carriers soam ~6 dB abaixo de 3)."""
     r, l = op['rates'], op['levels']
     if carrier:
-        tl = _clamp(7 + (tl_ref - op["out"]) * 1.2, 0, 90)
+        base = {1: 4, 2: 5, 3: 10, 4: 14}.get(n_car, 10)
+        tl = _clamp(base + (tl_ref - op["out"]) * 1.2, 0, 90)
     else:
-        # nível do modulador = índice de modulação; escala
-        # logarítmica aproximada dos dois chips
-        tl = _clamp((99 - op['out']) * 1.05, 0, 110)
+        tl = _clamp(18 + (99 - op['out']) * 0.85, 0, 110)
     ar = _clamp(31 * (r[0] / 99.0) ** 0.65, 1, 31) if l[0] > 0 \
         else _clamp(31 * (r[1] / 99.0) ** 0.65, 1, 31)
     dr = _clamp(31 * (r[1] / 99.0) ** 0.8, 0, 31)
     d2r = _clamp(31 * (r[2] / 99.0) ** 0.9, 0, 31)
-    sl = _clamp((99 - l[2]) * 15 / 99.0, 0, 15)
+    if l[2] >= 70:
+        d2r = 0  # L3 alto = sustain no DX7; D2R mataria a nota
+    elif l[2] >= 40:
+        d2r = _clamp(d2r * (70 - l[2]) / 30.0, 0, 31)
+    # SL pelo meio do caminho L2->L3 quando o envelope decai:
+    # L3=0 com R3 lento é decaimento gradual no DX7, não corte
+    # p/ silêncio no fim do DR como SL=15 fazia no YM2612
+    nivel_sl = (l[1] + l[2]) / 2.0 if l[2] < l[1] else l[2]
+    sl = _clamp((99 - nivel_sl) * 15 / 99.0, 0, 15)
     rr = _clamp(15 * (r[3] / 99.0) ** 0.8, 1, 15)
     if op['mode'] == 1:      # frequência fixa: vira mult 1
         mult = 1
@@ -540,71 +555,115 @@ def _dx7_env(op, carrier, tl_ref):
     det = op['detune'] - 7   # -7..+7
     if op['fine'] >= 75:
         det += 1
-    elif op['fine'] <= 25 and op['coarse'] > 0:
-        det -= 0             # fine baixo não desafina p/ baixo
     det = _clamp(det, -3, 3)
     dt = det if det >= 0 else 4 - det  # sinal+magnitude OPN
     return (dt, mult, tl, ar, dr, d2r, sl, rr)
 
 
-def dx7_para_ym(voice):
-    """Reduz 6 ops DX7 p/ 4 ops YM2612.
+def _dx7_carater_mod(op):
+    """Quanto um modulador define o caráter (tine/ataque/brilho):
+    razão alta, envelope que decai e nível de saída contam mais
+    que nível sozinho."""
+    pontos = op['out'] * 0.6
+    if op['coarse'] >= 3:
+        pontos += 35
+    elif op['coarse'] == 2:
+        pontos += 15
+    if op['levels'][2] <= op['levels'][1] - 20:
+        pontos += 25          # envelope de ataque que some
+    if op['detune'] not in (6, 7, 8):
+        pontos += 8           # desafinação = coro/movimento
+    return pontos
 
-    Decisão (documentada): carriers do algoritmo com maior nível
-    entram primeiro (até 3); o restante das vagas vai p/ os
-    moduladores de maior nível (índice de modulação). O algoritmo
-    YM2612 é o mais próximo do nº de carriers mantidos:
-    1 carrier -> alg 0 (cadeia), 2 -> alg 4 (dois pares),
-    3 -> alg 6 (par + 2 carriers), 4 -> alg 7 (aditivo).
-    Feedback DX7 (0-7) vai direto. Não é idêntico: envelope de
-    4 estágios vira AR/DR/D2R/SL/RR aproximado, LFO/pitch EG/
-    level scaling do DX7 não têm equivalente e são descartados."""
+
+def dx7_para_ym(voice):
+    """Reduz 6 ops DX7 p/ 4 ops YM2612 preservando pares.
+
+    Regra: cada carrier entra com o seu modulador direto
+    (OPn+1, na numeração DX7) como unidade; pares são pontuados
+    por nível do carrier + caráter do modulador (razão alta e
+    envelope de ataque valem mais que nível). Estrutura alvo:
+    2 pares -> YM alg 4; 1 par + 2 carriers -> alg 6;
+    1 carrier com cadeia/ramificação -> alg 0/2; aditivo ->
+    alg 7. Feedback DX7 é dividido por 2 (a escala do YM2612
+    satura bem antes). Não é idêntico: LFO/pitch EG/level
+    scaling não têm equivalente e são descartados."""
     ops = voice['ops']
-    carriers = _DX7_CARRIERS.get(voice['alg'], (1, 3))
-    cand_car = sorted((i for i in carriers if ops[i - 1]['out'] > 0),
-                      key=lambda i: -ops[i - 1]['out'])
-    cand_mod = sorted((i for i in range(1, 7)
-                       if i not in carriers
-                       and ops[i - 1]['out'] > 0),
-                      key=lambda i: -ops[i - 1]['out'])
-    sel_car = cand_car[:3]
-    sel_mod = cand_mod[:4 - len(sel_car)]
-    if len(sel_car) + len(sel_mod) < 4:  # completa com o resto
-        resto = [i for i in cand_car[3:] + cand_mod[len(sel_mod):]
-                 if i not in sel_car + sel_mod]
-        for i in resto:
-            if len(sel_car) + len(sel_mod) >= 4:
-                break
-            (sel_car if i in carriers else sel_mod).append(i)
-    while len(sel_car) + len(sel_mod) < 4:  # voz quase vazia
-        sel_mod.append(6)
-    tl_ref = max((ops[i - 1]['out'] for i in sel_car), default=99)
-    # ordem YM: moduladores primeiro, carriers por último,
-    # conforme o algoritmo alvo
-    n_car = len(sel_car)
-    if n_car <= 1:
-        alg = 0
-        ordem = [(i, False) for i in sel_mod[:3]] \
-            + [(sel_car[0] if sel_car else 1, True)]
-    elif n_car == 2:
-        alg = 4
-        mods = (sel_mod + [6, 6])[:2]
-        ordem = [(mods[0], False), (sel_car[0], True),
-                 (mods[1], False), (sel_car[1], True)]
-    elif n_car == 3:
-        alg = 6
-        mod = sel_mod[0] if sel_mod else 6
-        ordem = [(mod, False)] + [(i, True) for i in sel_car[:3]]
-    else:
-        alg = 7
-        ordem = [(i, True) for i in sel_car[:4]]
-    ym_ops = [_dx7_env(ops[i - 1], car, tl_ref) for i, car in ordem]
-    nota = ('DX7 alg %d -> YM alg %d; ops mantidos %s '
-            '(carriers %s); tradução 6->4 ops, não idêntico'
-            % (voice['alg'], alg,
-               ','.join(str(i) for i, _ in ordem),
-               ','.join(str(i) for i in sel_car)))
-    return (alg, _clamp(voice['fb'], 0, 7), ym_ops), nota
+    carriers = [i for i in _DX7_CARRIERS.get(voice['alg'], (1, 3))
+                if ops[i - 1]['out'] > 0]
+    if not carriers:
+        carriers = [1]
+    mods = [i for i in range(1, 7)
+            if i not in _DX7_CARRIERS.get(voice['alg'], ())
+            and ops[i - 1]['out'] > 0]
+
+    def mod_direto(car):
+        m = car + 1
+        return m if m in mods else None
+
+    # pares (modulador direto, carrier) pontuados
+    pares = []
+    for car in carriers:
+        m = mod_direto(car)
+        if m:
+            pares.append((ops[car - 1]['out']
+                          + _dx7_carater_mod(ops[m - 1]), m, car))
+    pares.sort(reverse=True)
+    fb = _clamp((voice['fb'] + 1) // 2, 0, 7)
+    tl_ref = max(ops[i - 1]['out'] for i in carriers)
+
+    def monta(alg, ordem):
+        n_car = sum(1 for _, car in ordem if car)
+        ym = [_dx7_env(ops[i - 1], car, tl_ref, n_car)
+              for i, car in ordem]
+        nota = ('DX7 alg %d -> YM alg %d; pares/ops mantidos %s '
+                '(carriers %s); tradução 6->4 ops preservando '
+                'pares modulador->carrier, não idêntico'
+                % (voice['alg'], alg,
+                   ','.join(str(i) for i, _ in ordem),
+                   ','.join(str(i) for i, c in ordem if c)))
+        return (alg, fb, ym), nota
+
+    if len(carriers) >= 2 and len(pares) >= 2:
+        # dois melhores pares: tine + corpo, como no E.PIANO 1
+        (_, m1, c1), (_, m2, c2) = pares[0], pares[1]
+        return monta(4, [(m1, False), (c1, True),
+                         (m2, False), (c2, True)])
+    if len(carriers) >= 3 and pares:
+        _, m1, c1 = pares[0]
+        outros = [c for c in carriers if c != c1][:2]
+        return monta(6, [(m1, False), (c1, True)]
+                     + [(c, True) for c in outros])
+    if len(carriers) == 2 and pares:
+        _, m1, c1 = pares[0]
+        outro = [c for c in carriers if c != c1][0]
+        # alg 6: par + carrier livre + carrier silencioso
+        return monta(6, [(m1, False), (c1, True), (outro, True),
+                         (outro, True)])
+    if len(carriers) == 1:
+        car = carriers[0]
+        ordenados = sorted(mods,
+                           key=lambda i: -_dx7_carater_mod(
+                               ops[i - 1]))
+        direto = mod_direto(car)
+        if direto and direto in ordenados:
+            ordenados.remove(direto)
+            ordenados.insert(0, direto)
+        sel = (ordenados + [6, 6, 6])[:3]
+        if len(mods) >= 3 and any(ops[i - 1]['coarse'] >= 3
+                                  for i in sel):
+            # ramificação: dois moduladores no carrier (alg 2:
+            # OP1->OP4 e OP2->OP3->OP4)
+            return monta(2, [(sel[1], False), (sel[2], False),
+                             (sel[0], False), (car, True)])
+        return monta(0, [(sel[2], False), (sel[1], False),
+                         (sel[0], False), (car, True)])
+    # aditivo / sem par útil: 4 carriers mais fortes
+    fortes = sorted(carriers,
+                    key=lambda i: -ops[i - 1]['out'])[:4]
+    while len(fortes) < 4:
+        fortes.append(fortes[0])
+    return monta(7, [(i, True) for i in fortes])
 
 
 # ------------------------------------------------------------------
