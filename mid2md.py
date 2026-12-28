@@ -1049,6 +1049,89 @@ def _fft_magnitudes_mod(amostras):
     return [abs(x) for x in a[:n // 2 + 1]]
 
 
+def _estimar_f0(trecho, mags, bin_hz):
+    """Fundamental real do sample tocado na taxa base (C-2).
+
+    Sample .mod não declara nota base: cada um foi gravado/
+    sintetizado numa afinação própria, e o período do tracker só
+    diz a razão de reprodução. Quem manda no tom é a fundamental
+    do sample. Estimativa por soma harmônica do espectro (o
+    harmônico mais forte NÃO é a fundamental: piano/lead têm o
+    2º harmônico acima dela) ponderada pela autocorrelação no
+    período candidato (rejeita sub-harmônico sem energia).
+    Devolve (f0_hz, confianca 0..1, autocorr)."""
+    if not mags or bin_hz <= 0 or len(trecho) < 64:
+        return 0.0, 0.0, 0.0
+
+    def mag_em(freq):
+        pos = freq / bin_hz
+        i = int(pos)
+        if i < 1 or i >= len(mags) - 1:
+            return 0.0
+        frac = pos - i
+        return mags[i] * (1 - frac) + mags[i + 1] * frac
+
+    # candidatos: picos do espectro e seus sub-harmônicos
+    picos = []
+    for i in range(2, len(mags) - 2):
+        freq = i * bin_hz
+        if 25 <= freq <= 2000 and mags[i] > mags[i - 1] \
+                and mags[i] >= mags[i + 1]:
+            picos.append((mags[i], freq))
+    picos.sort(reverse=True)
+    candidatos = set()
+    for _mag, freq in picos[:24]:
+        for div in (1, 2, 3):
+            if freq / div >= 25:
+                candidatos.add(round(freq / div, 2))
+    if not candidatos:
+        return 0.0, 0.0, 0.0
+    media = sum(trecho) / len(trecho)
+    xs = [x - media for x in trecho]
+    energia = sum(x * x for x in xs) or 1e-12
+
+    def autocorr(freq):
+        lag = SR_BASE_MOD / freq
+        if lag < 2 or lag >= len(xs) - 2:
+            return 0.0
+        i = int(lag)
+        frac = lag - i
+        soma = 0.0
+        for j in range(len(xs) - i - 1):
+            soma += xs[j] * (xs[j + i] * (1 - frac)
+                             + xs[j + i + 1] * frac)
+        return soma / energia * len(xs) / (len(xs) - lag)
+
+    melhor = (0.0, 0.0, 0.0)   # score, freq, autocorr
+    scores = []
+    for freq in candidatos:
+        harm = sum(mag_em(freq * k) / math.sqrt(k)
+                   for k in range(1, 9) if freq * k < SR_BASE_MOD / 2)
+        ac = autocorr(freq)
+        score = harm * (0.3 + 0.7 * max(0.0, min(1.0, ac)))
+        scores.append(score)
+        if score > melhor[0]:
+            melhor = (score, freq, ac)
+    score, freq, ac = melhor
+    if freq <= 0:
+        return 0.0, 0.0, 0.0
+    # refino parabólico no pico da fundamental, se ela tem energia
+    i = int(round(freq / bin_hz))
+    if 1 < i < len(mags) - 1 and mags[i] > 0.15 * (picos[0][0]
+                                                   if picos else 0):
+        a, b, c = mags[i - 1], mags[i], mags[i + 1]
+        denom = a - 2 * b + c
+        if denom:
+            freq = (i + 0.5 * (a - c) / denom) * bin_hz
+    # confiança: autocorrelação alta + score destacado do resto
+    scores.sort(reverse=True)
+    destaque = score / scores[1] if len(scores) > 1 and scores[1] \
+        else 2.0
+    confianca = max(0.0, min(1.0, 0.65 * max(0.0, ac)
+                             + 0.35 * min(1.0, destaque / 2.0)))
+    return freq, confianca, ac
+
+
 def _analisar_sample(s):
     """Mede o sample: envelope, loop, espectro, ruído x tom.
 
@@ -1077,11 +1160,16 @@ def _analisar_sample(s):
     # cruzamentos por zero: ruído e onda aguda cruzam muito
     cruz = sum(1 for i in range(1, n) if (xs[i - 1] < 0) != (xs[i] < 0))
     taxa_cruz = cruz / max(1, n)
-    # espectro do trecho mais forte (até 4096 amostras, Hann)
-    ini = int(ataque_janela * n / 16)
-    trecho = xs[ini:ini + 4096]
+    # espectro: loop sustentado manda (é o som que fica); sem loop,
+    # trecho mais forte (até 4096 amostras, Hann)
+    if s['loop_len'] > 64:
+        loop_xs = xs[s['loop_inicio']:
+                     s['loop_inicio'] + s['loop_len']] or xs
+        trecho = (loop_xs * (4096 // max(1, len(loop_xs)) + 1))[:4096]
+    else:
+        ini = int(ataque_janela * n / 16)
+        trecho = xs[ini:ini + 4096]
     if len(trecho) < 1024 and s['loop_len'] > 2:
-        # loop curto sustentado: repete o loop p/ medir o espectro
         loop_xs = xs[s['loop_inicio']:
                      s['loop_inicio'] + s['loop_len']] or xs
         trecho = (loop_xs * (4096 // max(1, len(loop_xs)) + 1))[:4096]
@@ -1097,20 +1185,23 @@ def _analisar_sample(s):
         geo = math.exp(sum(math.log(m + 1e-12) for m in mags)
                        / len(mags))
         planicidade = geo / (total / len(mags))
-        # fundamental: maior pico abaixo de 1/4 do espectro
-        limite = max(2, len(mags) // 4)
-        pico_idx = max(range(1, limite), key=lambda i: mags[i])
-        f0_hz = pico_idx * SR_BASE_MOD / (2 * (len(mags) - 1))
+        # fundamental real (soma harmônica + autocorrelação);
+        # o pico mais forte costuma ser harmônico, não a f0
+        bin_hz = SR_BASE_MOD / (2 * (len(mags) - 1))
+        f0_hz, f0_conf, f0_ac = _estimar_f0(trecho, mags, bin_hz)
+        pico_idx = max(1, int(round(f0_hz / bin_hz))) if f0_hz else 1
         # harmônicos relativos à fundamental (2x,3x,4x,5x)
+        base_mag = mags[pico_idx] if pico_idx < len(mags) else 0.0
         harmonicos = []
         for mult in (2, 3, 4, 5):
             idx = pico_idx * mult
             harmonicos.append(round(
-                mags[idx] / mags[pico_idx], 3)
-                if idx < len(mags) and mags[pico_idx] else 0.0)
-        energia_f0 = mags[pico_idx] / total
+                mags[idx] / base_mag, 3)
+                if idx < len(mags) and base_mag else 0.0)
+        energia_f0 = base_mag / total
     else:
         centroide_hz, planicidade, f0_hz = 0.0, 1.0, 0.0
+        f0_conf, f0_ac = 0.0, 0.0
         harmonicos, energia_f0 = [0, 0, 0, 0], 0.0
     nome = s['nome'].lower()
     tipo_bateria = None
@@ -1137,7 +1228,8 @@ def _analisar_sample(s):
         taxa_cruzamento_zero=round(taxa_cruz, 3),
         centroide_hz=round(centroide_hz), planicidade=round(
             planicidade, 3),
-        f0_hz=round(f0_hz, 1), harmonicos=harmonicos,
+        f0_hz=round(f0_hz, 1), f0_confianca=round(f0_conf, 3),
+        f0_autocorr=round(f0_ac, 3), harmonicos=harmonicos,
         energia_fundamental=round(energia_f0, 3),
         tipo_bateria_nome=tipo_bateria, familia_dica=familia_dica,
         percussivo=percussivo, ruidoso=ruidoso, quadrada=quadrada)
@@ -1352,11 +1444,15 @@ def parse_mod(path, modo_sample='auto'):
         decisao, motivo = _decidir_sample(s, an, modo_sample)
         s['analise'] = an
         s['decisao'] = decisao
+        afinacao = _calibrar_afinacao(s, an, decisao)
+        s['afinacao'] = afinacao
         entrada = dict(sample=s['indice'], nome=s['nome'],
                        decisao=decisao, motivo=motivo,
+                       afinacao=afinacao,
                        analise={k: an[k] for k in (
                            'duracao_seg', 'loop', 'sustain_rel',
                            'centroide_hz', 'planicidade', 'f0_hz',
+                           'f0_confianca', 'f0_autocorr',
                            'harmonicos', 'percussivo', 'ruidoso',
                            'quadrada', 'tipo_bateria_nome',
                            'familia_dica') if k in an})
@@ -1366,7 +1462,10 @@ def parse_mod(path, modo_sample='auto'):
             samples_pcm.append(dict(
                 nome='MOD %d %s' % (s['indice'], s['nome'] or 'sample'),
                 u8=u8, truncado=truncado,
-                nota_base=48))
+                # PCM melódico: nota base = tom real do sample na
+                # taxa base; a nota corrigida reproduz na mesma
+                # razão do tracker, sem corrigir duas vezes
+                nota_base=48 + afinacao['shift_semitons']))
             entrada['pcm_bytes'] = len(u8)
             entrada['pcm_truncado'] = truncado
         if decisao in ('fm', 'psg'):
@@ -1483,7 +1582,9 @@ def parse_mod(path, modo_sample='auto'):
                     if porta and st['nota_aberta'] is not None:
                         # tone portamento: desliza sem retrigger;
                         # aproxima mudando o pitch da nota aberta
-                        st['nota_aberta']['pitch'] = pitch
+                        st['nota_aberta']['pitch'] = pitch + \
+                            s.get('afinacao', {}).get(
+                                'shift_semitons', 0)
                         efeitos_vistos['portamento_aproximado'] += 1
                     else:
                         # fecha nota anterior do canal
@@ -1507,7 +1608,9 @@ def parse_mod(path, modo_sample='auto'):
                                 or ('hat_fechado'
                                     if s['analise'].get('ruidoso')
                                     else 'kick'), 36)
-                                if eh_bateria else pitch),
+                                if eh_bateria else
+                                pitch + s.get('afinacao', {}).get(
+                                    'shift_semitons', 0)),
                             velocity=vel,
                             start_tick=ini_linha * (PPQ_MOD // 4),
                             end_tick=(ini_linha + 1) * (PPQ_MOD // 4),
@@ -1522,6 +1625,11 @@ def parse_mod(path, modo_sample='auto'):
                             nota['mod_pcm_idx'] = s['pcm_idx']
                         if s.get('decisao') == 'bateria_pcm':
                             nota['mod_pcm_idx'] = s['pcm_idx']
+                            # razão de reprodução do período
+                            # escrito (C-3 = +12 = dobro da taxa);
+                            # sem isso drum tocado fora do C-2
+                            # sai em outra oitava/velocidade
+                            nota['mod_rel_periodo'] = pitch - 48
                         if s.get('familia_mod'):
                             nota['familia_mod'] = s['familia_mod']
                         if s.get('decisao') == 'psg':
@@ -1622,6 +1730,46 @@ def parse_mod(path, modo_sample='auto'):
             'arranjo carrega os samples PCM decididos',
         ])
     return midi, info
+
+
+def _calibrar_afinacao(s, an, decisao):
+    """Afinação real do sample -> shift em semitons.
+
+    O período do tracker só define a razão de reprodução: quem
+    manda no tom é a fundamental do sample tocado na taxa base
+    (C-2 = period 428, nota escrita MIDI 48). Sample gravado em
+    outra afinação soa deslocado do escrito — e cada sample tem
+    a sua, então sem calibrar cada instrumento sai num tom.
+    Shift inteiro aplicado às notas FM/PSG (e à nota base do
+    PCM melódico); resíduo em cents registrado. Percussão não
+    calibra tom (playback preserva a razão do período escrito);
+    sample ruidoso/sem fundamental confiável fica como escrito."""
+    f0 = an.get('f0_hz') or 0.0
+    conf = an.get('f0_confianca') or 0.0
+    base = dict(f0_hz=f0, confianca=conf,
+                finetune=s['finetune'], shift_semitons=0,
+                offset_semitons=None, residuo_cents=None,
+                aplicado=False)
+    if decisao == 'bateria_pcm':
+        base['motivo'] = ('percussão: tom não calibra; playback '
+                          'PCM preserva a razão do período escrito')
+        return base
+    if not f0 or conf < 0.45 or an.get('planicidade', 1) > 0.45:
+        base['motivo'] = ('fundamental sem confiança (conf %.2f, '
+                          'planicidade %.2f): mantém nota escrita'
+                          % (conf, an.get('planicidade', 1)))
+        return base
+    offset = (69 + 12 * math.log2(f0 / 440.0) - 48
+              + s['finetune'] / 8.0)
+    shift = int(round(offset))
+    base.update(offset_semitons=round(offset, 2),
+                shift_semitons=shift,
+                residuo_cents=round((offset - shift) * 100),
+                aplicado=shift != 0,
+                motivo=('fundamental %.1f Hz na taxa base: soa '
+                        '%+.2f semitons da nota escrita'
+                        % (f0, offset)))
+    return base
 
 
 def _programa_do_sample(s):
@@ -2902,7 +3050,10 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
         vel = n['velocity'] / 127.0
         if n.get('mod_pcm_idx') is not None and mod_samples \
                 and alvo != noise_idx:
-            nota_mod = 108
+            # bateria .mod: reproduz na razão do período escrito
+            # (drum em C-3 toca no dobro da taxa, como no tracker)
+            nota_mod = max(60, min(156, 108 + n.get(
+                'mod_rel_periodo', 0)))
             if tipo == 'mod_pcm':
                 nota_mod = max(60, min(156, 108 + n['pitch']
                                        - mod_samples[

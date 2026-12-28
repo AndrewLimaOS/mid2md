@@ -485,6 +485,19 @@ belong to whoever made the .mod, and the arrangement carries the
 PCM samples it decided on. XM/IT/S3M are a next step. An original
 example module is in `exemplos/vidro-e-sol.mod`.
 
+**Sample tuning calibration:** a .mod sample declares no base
+note — the tracker period only sets the playback ratio, and each
+sample was recorded/synthesized at its own tuning, so instruments
+can sound semitones/octaves away from the written note, each in a
+different key. The translator measures each melodic sample's real
+fundamental at the base rate (harmonic-sum spectrum + autocorrelation,
+finetune included) and shifts its notes by the measured integer
+semitones (residual cents recorded in `mod.decisoes[].afinacao`);
+melodic PCM gets the corrected base note, and drum PCM replays at
+the written period's ratio (a drum written at C-3 plays at double
+rate, as in the tracker). Noisy samples without a confident
+fundamental keep the written note, declared in the audit.
+
 ### Several MIDIs of the same song
 
 Pass two or more `.mid` files (positional, or repeating `--midi`).
@@ -1228,6 +1241,20 @@ auditoria, não fingidos. Limites honestos: patch FM de sample
 fez o .mod, e o arranjo carrega os samples PCM decididos.
 XM/IT/S3M ficam como próximo passo. Um módulo de exemplo original
 está em `exemplos/vidro-e-sol.mod`.
+
+**Calibração de afinação do sample:** sample .mod não declara nota
+base — o período do tracker só define a razão de reprodução, e
+cada sample foi gravado/sintetizado numa afinação própria, então
+instrumentos podem soar semitons/oitavas longe da nota escrita,
+cada um num tom. O tradutor mede a fundamental real de cada
+sample melódico na taxa base (soma harmônica do espectro +
+autocorrelação, finetune incluído) e desloca as notas pelos
+semitons inteiros medidos (resíduo em cents registrado em
+`mod.decisoes[].afinacao`); o PCM melódico recebe a nota base
+corrigida, e a bateria PCM reproduz na razão do período escrito
+(bumbo escrito em C-3 toca no dobro da taxa, como no tracker).
+Sample ruidoso sem fundamental confiável mantém a nota escrita,
+declarado na auditoria.
 
 ### Vários MIDIs da mesma música
 
