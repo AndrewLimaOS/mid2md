@@ -16,6 +16,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (strict mode, refinement, `--vocal`). Unsupported guide formats
   now fail with a clear error.
 
+- **Program sample (`--sample-programa PROGRAM=FILE`)**: a real
+  sample (.sf2 preset or .wav) plays that GM program's notes on
+  PCM instead of the FM patch (e.g. an Impact Hit replacing the
+  Orchestral Hit), with PCM priority and the drum channel
+  reserved for 4 steps so the tail is not cut. SF2 zones now
+  honor `overridingRootKey`, coarse/fine tune, attenuation and
+  the global instrument zone — ignoring the root key played one
+  real-world hit two octaves too high and nearly inaudible.
+- **Guitar solo detection**: a rhythm-guitar channel that turns
+  into a solo (high notes, high velocity, melody absent in the
+  bar) is reclassified per section as counter-melody on FM with
+  the guitar patch and priority over harmony/arpeggio; PSG is
+  only echo/doubling, never the solo voice.
+
 ## [0.1.0] - 2026-12-28
 
 First public release. MID2MD was built and tested on 2026-12-27/28
@@ -130,6 +144,21 @@ projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
   via ffmpeg, `.wav`/`.ogg`/`.m4a` — em tudo que aceitava guia
   MP3 (modo estrito, refinamento, `--vocal`). Formato de guia não
   suportado agora falha com erro claro.
+
+- **Sample de programa (`--sample-programa PROGRAMA=ARQUIVO`)**:
+  um sample de verdade (preset .sf2 ou .wav) toca as notas
+  daquele programa GM no PCM no lugar do patch FM (ex.: um
+  Impact Hit no lugar do Orchestral Hit), com prioridade no PCM
+  e o canal reservado por 4 passos p/ a cauda não ser cortada.
+  Zonas SF2 agora respeitam `overridingRootKey`, afinação
+  grossa/fina, atenuação e a zona global do instrumento —
+  ignorar a raiz tocava um hit real duas oitavas acima e quase
+  inaudível.
+- **Detecção de solo de guitarra**: canal de guitarra rítmica
+  que vira solo (notas agudas, velocity alta, melodia ausente
+  no compasso) é reclassificado por trecho como contramelodia
+  FM com patch de guitarra e prioridade sobre
+  harmonia/arpejo; PSG só eco/dobra, nunca a voz do solo.
 
 ## [0.1.0] - 2026-12-28
 

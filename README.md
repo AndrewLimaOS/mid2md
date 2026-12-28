@@ -528,6 +528,17 @@ at yamahablackboxes.com, VRC101–VRC112), and instruments you rip
 from your own games/tools (Furnace/DefleMask export `.fui`/`.dmp`).
 This repository ships no third-party patches.
 
+### Program sample (`--sample-programa`)
+
+`--sample-programa 55=Impact_Hit.sf2` plays a real sample (SF2
+preset of that program, or a .wav) on PCM for that GM program's
+notes instead of the FM patch — e.g. your own Impact Hit where
+the MIDI has Orchestral Hit. It has PCM priority, the channel
+stays reserved for 4 steps so drums do not cut its tail, and
+SF2 root key/tuning/attenuation are honored. Guitar channels
+that turn into a solo in a section are likewise promoted to FM
+counter-melody with the guitar patch, never left as quiet PSG.
+
 ### Tracker .mod: sample -> instrument translator (`--mod-sample`)
 
 ```sh
@@ -1363,6 +1374,18 @@ VRC do DX7 em yamahablackboxes.com, VRC101–VRC112) e
 instrumentos ripados dos seus jogos/ferramentas (Furnace/
 DefleMask exportam `.fui`/`.dmp`). Este repositório não inclui
 patch de terceiros.
+
+### Sample de programa (`--sample-programa`)
+
+`--sample-programa 55=Impact_Hit.sf2` toca um sample de verdade
+(preset SF2 daquele programa, ou um .wav) no PCM nas notas
+daquele programa GM, no lugar do patch FM — ex.: seu Impact Hit
+onde o MIDI tem Orchestral Hit. Tem prioridade no PCM, o canal
+fica reservado por 4 passos p/ a bateria não cortar a cauda, e
+raiz/afinação/atenuação do SF2 são respeitadas. Canal de
+guitarra que vira solo num trecho também é promovido a
+contramelodia FM com patch de guitarra, nunca fica como PSG
+quietinho.
 
 ### Tracker .mod: tradutor sample -> instrumento (`--mod-sample`)
 

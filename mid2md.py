@@ -2273,14 +2273,36 @@ def alocar(midi, infos, perfil='dualpcm'):
                 sorted(grupo, key=lambda x: -x['pitch'])):
             n['voice_rank'] = rank
     melodicas = [n for n in notas if not infos[n['channel']]['bateria']]
+    # solo de guitarra por trecho: canal classificado rítmica pelo
+    # todo (power chords) pode virar SOLO num trecho — notas
+    # agudas, velocity alta, quase monofônicas e sem a melodia
+    # principal no compasso (Oversoul compassos 85-93: guitarra
+    # dist velocity 127 sem sax; como rítmica caía no PSG
+    # inaudível). Essas notas viram contramelodia FM com patch
+    # de guitarra e prioridade sobre harmonia/arpejo.
+    melodia_por_compasso = Counter(
+        n['start_step'] // 16 for n in melodicas
+        if infos[n['channel']].get('funcao') == 'melodia')
+    solo_guitarra_notas = 0
     for n in melodicas:
         funcao = infos[n['channel']]['funcao']
+        familia_nota = familia_do_programa(n.get('program') or 0)
+        if funcao in ('ritmica', 'harmonia', 'arpejo') and \
+                familia_nota in ('dist', 'guitarra_limpa',
+                                 'muted', 'violao') and \
+                n['pitch'] >= 65 and n['velocity'] >= 100 and \
+                melodia_por_compasso.get(
+                    n['start_step'] // 16, 0) <= 2:
+            funcao = 'contramelodia'
+            n['solo_guitarra'] = True
+            solo_guitarra_notas += 1
         n['funcao'] = funcao
         n['prioridade'] = (PRIORIDADE_FUNCAO[funcao]
                            + _papel_acorde(
                                n['pitch'],
                                baixo_por_passo.get(n['start_step']))
-                           + n['velocity'] / 127.0 * 3)
+                           + n['velocity'] / 127.0 * 3
+                           + (15 if n.get('solo_guitarra') else 0))
     melodicas.sort(key=lambda n: (n['start_step'], -n['prioridade'],
                                   -n['pitch']))
     colocadas = []                 # notas alocadas (dicts novos)
@@ -2315,6 +2337,11 @@ def alocar(midi, infos, perfil='dualpcm'):
         secao = ini // 64
         pref = _preferencia(n['funcao'], indice_funcao[n['channel']],
                             tem_baixo, perfil)
+        if n.get('solo_guitarra'):
+            # solo manda nos FM antes de qualquer PSG (PSG só
+            # eco/dobra, nunca a voz principal do solo)
+            pref = [0, 1, 2, 3] + [a for a in pref
+                                    if a not in (0, 1, 2, 3)]
         if n.get('forcar_psg') and prof['psg_lista']:
             # sample .mod de onda quadrada: PSG é a tradução
             # (baixo quadrado prefere o PSG de apoio grave)
@@ -2325,6 +2352,8 @@ def alocar(midi, infos, perfil='dualpcm'):
                 p for p in pref if p not in prof['psg_lista']]
         mapeado = mapa_secao.get((secao, n['channel'],
                                   n.get('voice_rank', 0)))
+        if n.get('solo_guitarra'):
+            mapeado = None  # casa antiga da rítmica não vale p/ solo
         if mapeado is not None and mapeado in pref:
             pref = [mapeado] + [p for p in pref if p != mapeado]
         alvo_escolhido = None
@@ -2377,6 +2406,32 @@ def alocar(midi, infos, perfil='dualpcm'):
     # ---- bateria: tradução GM completa, distribuição fixa ----
     bateria = [n for n in notas if infos[n['channel']]['bateria']]
     hits = {}  # (alvo, passo) -> (prioridade, nota, tipo)
+    # sample de programa (--sample-programa, ex. Impact Hit no
+    # lugar do Orchestral Hit): prioridade no PCM, bateria cai
+    # p/ fallback/noise no mesmo passo
+    prioritarios = [n for n in notas_mod_pcm
+                    if n.get('sample_prioritario')]
+    notas_mod_pcm = [n for n in notas_mod_pcm
+                     if not n.get('sample_prioritario')]
+    mod_pcm_prioritarios = 0
+    # canal reservado por 4 passos (0,44 s a 136 BPM) depois do
+    # hit prioritário: kick/snare seguintes caem p/ fallback em
+    # vez de cortar a cauda do sample (o próximo hit prioritário
+    # pode redisparar, como no original)
+    reserva_pcm = set()
+    for n in prioritarios:
+        alvos_pcm = [6, 5] if perfil == 'dualpcm' else [5]
+        for alvo in alvos_pcm:
+            chave = (alvo, n['start_step'])
+            if chave not in hits:
+                hits[chave] = (90, n, 'mod_pcm')
+                mod_pcm_prioritarios += 1
+                for passo_reserva in range(n['start_step'] + 1,
+                                           n['start_step'] + 5):
+                    reserva_pcm.add((alvo, passo_reserva))
+                break
+        else:
+            descartes['mod_pcm_sem_canal'] += 1
     descartes_bat = Counter()
     sem_mapeamento = Counter()
     fallbacks = Counter()
@@ -2404,17 +2459,30 @@ def alocar(midi, infos, perfil='dualpcm'):
         colocado = False
         for i, alvo in enumerate(alvos):
             chave = (alvo, n['start_step'])
+            if chave in reserva_pcm:
+                continue
             if chave not in hits:
                 hits[chave] = (prio, n, tipo)
                 if i > 0:
                     fallbacks[tipo] += 1
                 colocado = True
                 break
+        if not colocado and (alvos[0], n['start_step']) \
+                in reserva_pcm and tipo in (
+                    'kick', 'snare', 'tom', 'crash', 'clap'):
+            # cauda do sample prioritário manda: a bateria vai
+            # p/ o noise neste passo em vez de sumir/cortar
+            chave_noise = (prof['noise_idx'], n['start_step'])
+            if chave_noise not in hits:
+                hits[chave_noise] = (prio, n, 'clap'
+                                     if tipo != 'kick' else 'perc_noise')
+                fallbacks[tipo] += 1
+                colocado = True
         if not colocado:
             descartes_bat['bateria_conflito_mesmo_passo'] += 1
     # samples melódicos .mod no PCM: orçamento depois da bateria
     # (kick PCM1 e snare PCM2 vencem; conflito é registrado)
-    mod_pcm_mantidas = 0
+    mod_pcm_mantidas = mod_pcm_prioritarios
     for n in notas_mod_pcm:
         alvos_pcm = [6, 5] if perfil == 'dualpcm' else [5]
         colocado = False
@@ -2442,6 +2510,7 @@ def alocar(midi, infos, perfil='dualpcm'):
         descartes_bateria=dict(descartes_bat),
         bateria_sem_mapeamento={str(k): v for k, v in
                                 sorted(sem_mapeamento.items())},
+        notas_solo_guitarra=solo_guitarra_notas,
         notas_truncadas_por_stealing=truncadas,
         transposicoes_oitava_psg=transpostas_psg,
         por_canal_alvo=dict(Counter(prof['nomes'][c['alvo']]
@@ -3055,13 +3124,14 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
             nota_mod = max(60, min(156, 108 + n.get(
                 'mod_rel_periodo', 0)))
             if tipo == 'mod_pcm':
-                nota_mod = max(60, min(156, 108 + n['pitch']
-                                       - mod_samples[
-                                           n['mod_pcm_idx']]
-                                       .get('nota_base', 48)))
+                nota_mod = max(60, min(156, round(
+                    108 + n['pitch']
+                    - mod_samples[n['mod_pcm_idx']]
+                    .get('nota_base', 48))))
+            vol_mod = 127 if n.get('sample_prioritario') \
+                else _vol_pcm(round(118 + 9 * vel))
             linhas[alvo][passo] = (
-                nota_mod, _ins_mod(n['mod_pcm_idx']),
-                _vol_pcm(round(118 + 9 * vel)))
+                nota_mod, _ins_mod(n['mod_pcm_idx']), vol_mod)
             mix_info['mod_pcm_notas'] += 1
         elif tipo == 'kick':
             linhas[alvo][passo] = (108, ins_kick,
@@ -5377,12 +5447,15 @@ def _aplicar_vocal(colocadas, hits, chunks, steps_compasso,
     # bateria: PCM2 (alvo 6) -> noise nos compassos com vocal
     prioridade = {'snare': 95, 'crash': 90, 'clap': 85, 'tom': 75,
                   'hat_aberto': 70, 'hat_fechado': 65, 'ride': 60,
-                  'perc_noise': 50, 'perc': 45, 'kick': 100}
+                  'perc_noise': 50, 'perc': 45, 'kick': 100,
+                  'mod_pcm': 110}
     por_chave = {}
     migrados = sobre_hat = descartados = 0
     for alvo, passo, n, tipo in hits:
         if alvo == 6 and passo // steps_compasso in compassos_vocal:
-            alvo = noise_idx
+            # sample de programa (Impact Hit) não vai p/ o noise:
+            # ocupa o PCM1 no compasso com voz (vence o kick)
+            alvo = 5 if tipo == 'mod_pcm' else noise_idx
             migrados += 1
             chave = (alvo, passo)
             if chave in por_chave:
@@ -7543,6 +7616,191 @@ def _refinar_timbre(colocadas, hits, total_steps, midi, titulo,
 # CLI
 # ---------------------------------------------------------------------
 
+
+def _carregar_sample_programa(spec):
+    """--sample-programa PROGRAMA=ARQUIVO: sample de verdade (.sf2
+    preset do programa, ou .wav) p/ tocar no PCM as notas daquele
+    programa GM, no lugar do patch FM (ex.: 55=Impact_Hit.sf2 troca
+    o Orchestral Hit pelo sample do usuário). Devolve (programa,
+    dict p/ mod_samples)."""
+    if '=' not in spec:
+        raise ErroUso('--sample-programa espera PROGRAMA=ARQUIVO '
+                      '(ex.: 55=Impact_Hit.sf2)')
+    prog_s, caminho = spec.split('=', 1)
+    caminho = os.path.expanduser(caminho)
+    try:
+        programa = int(prog_s)
+    except ValueError:
+        raise ErroUso('--sample-programa: programa inválido %r'
+                      % prog_s)
+    if not os.path.exists(caminho):
+        raise ErroUso('--sample-programa: arquivo não encontrado: %s'
+                      % caminho)
+    ext = os.path.splitext(caminho)[1].lower()
+    nome = os.path.splitext(os.path.basename(caminho))[0]
+    if ext == '.sf2':
+        dados = open(caminho, 'rb').read()
+        # preset do programa -> zonas do instrumento -> sample
+        def _chunks(off, end):
+            while off + 8 <= end:
+                cid = dados[off:off + 4]
+                sz = struct.unpack('<I', dados[off + 4:off + 8])[0]
+                yield cid, off + 8, sz
+                off += 8 + sz + (sz & 1)
+        smpl = None
+        pdta = {}
+        for cid, off, sz in _chunks(12, len(dados)):
+            if cid != b'LIST':
+                continue
+            tipo = dados[off:off + 4]
+            for c2, o2, s2 in _chunks(off + 4, off + sz):
+                if tipo == b'sdta' and c2 == b'smpl':
+                    smpl = (o2, s2)
+                elif tipo == b'pdta':
+                    pdta[c2] = (o2, s2)
+        if smpl is None or b'phdr' not in pdta:
+            raise ErroUso('--sample-programa: .sf2 sem preset/sample '
+                          'legível: %s' % caminho)
+        o, sz = pdta[b'phdr']
+        preset = None
+        for i in range(sz // 38):
+            r = dados[o + i * 38:o + (i + 1) * 38]
+            nome_p = r[:20].split(b'\0')[0].decode('latin1')
+            pr, bank, bag = struct.unpack('<HHH', r[20:26])
+            if pr == programa and nome_p != 'EOP':
+                preset = (nome_p, bag)
+                break
+        if preset is None:
+            raise ErroUso('--sample-programa: nenhum preset do '
+                          'programa %d em %s' % (programa, caminho))
+        nome = preset[0]
+        # instrumento via pgen (gen 41) da zona do preset
+        o, sz = pdta[b'pbag']
+        # zonas do preset: bags ate o bag do proximo preset (EOP)
+        o_phdr, sz_phdr = pdta[b'phdr']
+        bag_fim = sz // 4 - 1
+        for i in range(sz_phdr // 38):
+            r = dados[o_phdr + i * 38:o_phdr + (i + 1) * 38]
+            bag_i = struct.unpack('<H', r[24:26])[0]
+            if bag_i > preset[1]:
+                bag_fim = bag_i
+                break
+        gen_ini = struct.unpack('<H', dados[o + preset[1] * 4:
+                                            o + preset[1] * 4 + 2])[0]
+        gen_fim = struct.unpack('<H', dados[o + bag_fim * 4:
+                                            o + bag_fim * 4 + 2])[0]
+        o, sz = pdta[b'pgen']
+        inst_idx = None
+        for j in range(gen_ini, gen_fim):
+            op, amt = struct.unpack('<Hh', dados[o + j * 4:
+                                                 o + j * 4 + 4])
+            if op == 41:
+                inst_idx = amt
+        if inst_idx is None:
+            raise ErroUso('--sample-programa: preset sem instrumento')
+        o, sz = pdta[b'inst']
+        ibag_ini = struct.unpack('<H', dados[o + inst_idx * 22 + 20:
+                                             o + inst_idx * 22 + 22])[0]
+        ibag_fim = struct.unpack(
+            '<H', dados[o + (inst_idx + 1) * 22 + 20:
+                        o + (inst_idx + 1) * 22 + 22])[0]
+        o_bag, _ = pdta[b'ibag']
+        o_gen, _ = pdta[b'igen']
+        o_shdr, _ = pdta[b'shdr']
+        zonas = []
+        gens_global = {}
+        for b in range(ibag_ini, ibag_fim):
+            g_ini = struct.unpack('<H', dados[o_bag + b * 4:
+                                              o_bag + b * 4 + 2])[0]
+            g_fim = struct.unpack('<H', dados[o_bag + (b + 1) * 4:
+                                              o_bag + (b + 1) * 4 + 2])[0]
+            gens = {}
+            for j in range(g_ini, g_fim):
+                op, amt = struct.unpack('<Hh', dados[o_gen + j * 4:
+                                                     o_gen + j * 4 + 4])
+                gens[op] = amt
+            if 53 not in gens:
+                # zona global do instrumento: vale p/ as demais
+                gens_global = gens
+                continue
+            gens = {**gens_global, **gens}
+            r = dados[o_shdr + gens[53] * 46:
+                      o_shdr + (gens[53] + 1) * 46]
+            ini, fim, _ls, _le, taxa = struct.unpack('<IIIII', r[20:40])
+            ini += gens.get(4, 0) * 32768 + gens.get(0, 0)
+            fim += gens.get(12, 0) * 32768 + gens.get(1, 0)
+            # raiz real da zona: overridingRootKey (gen 58) manda
+            # sobre o shdr; coarse/fine tune (51/52) deslocam a
+            # afinação. Ignorar isso tocava o Impact Hit do
+            # Athrio 2 oitavas acima (raiz 84 lida como 60):
+            # 4x rápido, sem corpo, "muito silencioso".
+            raiz_zona = gens.get(58, r[40] or 60) \
+                + gens.get(51, 0) + gens.get(52, 0) / 100.0
+            atenuacao_db = gens.get(48, 0) / 10.0
+            zonas.append((ini, fim, taxa, raiz_zona,
+                          atenuacao_db))
+        if not zonas:
+            raise ErroUso('--sample-programa: preset sem zona de '
+                          'sample')
+        # mistura as zonas (estéreo L/R) em mono
+        n = max(f - i for i, f, _t, _r, _a in zonas)
+        taxa = zonas[0][2]
+        raiz = zonas[0][3]
+        mono = [0.0] * n
+        for ini, fim, _t, _r, atenuacao_db in zonas:
+            # initialAttenuation (gen 48, centibels) da zona
+            ganho_zona = 10 ** (-atenuacao_db / 20.0) / len(zonas)
+            for k in range(fim - ini):
+                v = struct.unpack(
+                    '<h', dados[smpl[0] + (ini + k) * 2:
+                                smpl[0] + (ini + k) * 2 + 2])[0]
+                mono[k] += v * ganho_zona
+    elif ext == '.wav':
+        import wave as _wave
+        with _wave.open(caminho, 'rb') as w:
+            taxa = w.getframerate()
+            canais = w.getnchannels()
+            largura = w.getsampwidth()
+            bruto = w.readframes(w.getnframes())
+        if largura != 2:
+            raise ErroUso('--sample-programa: .wav precisa ser '
+                          '16-bit')
+        vals = struct.unpack('<%dh' % (len(bruto) // 2), bruto)
+        mono = [sum(vals[i:i + canais]) / canais
+                for i in range(0, len(vals), canais)]
+        raiz = 60
+    else:
+        raise ErroUso('--sample-programa: formato não suportado '
+                      '%s (use .sf2 ou .wav)' % ext)
+    # reamostra p/ 13.750 Hz unsigned 8-bit, teto 1,2 s declarado
+    max_n = int(taxa * 1.2)
+    truncado = len(mono) > max_n
+    mono = mono[:max_n]
+    saida_n = max(1, int(len(mono) * SR_PCM_MOD / taxa))
+    pico = max((abs(v) for v in mono), default=1) or 1
+    ganho = 120.0 / pico
+    out = bytearray()
+    for i in range(saida_n):
+        pos = i * taxa / SR_PCM_MOD
+        i0 = int(pos)
+        i1 = min(len(mono) - 1, i0 + 1)
+        frac = pos - i0
+        v = mono[i0] * (1 - frac) + mono[i1] * frac
+        if i > saida_n * 0.95:
+            v *= (saida_n - i) / max(1, saida_n * 0.05)
+        out.append(max(0, min(255, round(128 + v * ganho))))
+    # presença: sample de impacto tem crest alto (pico normalizado
+    # mas RMS ~18 dB abaixo) e some na mix; saturação suave igual
+    # à da bateria PCM sobe o corpo sem estourar o pico
+    u8_final = _sample_reforcado(bytes(out), ganho=2.8,
+                                 cauda=False)
+    return programa, dict(
+        nome='SAMPLE %s (programa %d)' % (nome, programa),
+        u8=u8_final, truncado=truncado, nota_base=raiz,
+        origem=os.path.basename(caminho), prioritario=True,
+        duracao_seg=round(len(mono) / taxa, 3))
+
+
 def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
              fazer_exports=True, driver='dualpcm', loop=False,
              furnace=None, ffmpeg=None, mp3_guia=None, mp3_mix=False,
@@ -7551,7 +7809,8 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
              sem_bateria_guia=False, refinar=None,
              preencher=True, reforco_pcm=True,
              vocal=False, vocal_modelo=None, vocal_limiar=0.35,
-             vocal_stem=None, patches=None, mod_sample='auto'):
+             vocal_stem=None, patches=None, mod_sample='auto',
+             sample_programa=()):
     if vocal or vocal_stem:
         if not mp3_guia:
             raise ErroUso('--vocal exige o guia com a voz: '
@@ -7649,7 +7908,37 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
         if mp3_guia:
             guia = analisar_guia(mp3_guia, midi, ffmpeg=ffmpeg)
         infos = analisar_canais(midi)
+    samples_programa = []
+    for spec in sample_programa or ():
+        programa_sp, info_sp = _carregar_sample_programa(spec)
+        idx_sp = len(samples_programa)
+        samples_programa.append(info_sp)
+        # um hit por passo: pares de oitava viram um hit (o de
+        # maior velocity), o sample toca na altura dele
+        por_passo = {}
+        for n in midi['notes']:
+            if n.get('program') == programa_sp and \
+                    not infos[n['channel']]['bateria']:
+                atual = por_passo.get(n['start_step']
+                                      if 'start_step' in n else None)
+                por_passo.setdefault('__pendente__', []).append(n)
+        for n in por_passo.get('__pendente__', []):
+            n['sample_programa_idx'] = idx_sp
     quant = quantizar(midi)
+    if samples_programa:
+        # depois de quantizar: dedupe por passo e marca p/ PCM
+        for idx_sp in range(len(samples_programa)):
+            por_passo = {}
+            for n in midi['notes']:
+                if n.get('sample_programa_idx') == idx_sp:
+                    atual = por_passo.get(n['start_step'])
+                    if atual is None or \
+                            n['velocity'] > atual['velocity']:
+                        por_passo[n['start_step']] = n
+            for n in por_passo.values():
+                n['mod_pcm'] = True
+                n['mod_pcm_idx'] = idx_sp
+                n['sample_prioritario'] = True
     colocadas, hits, stats = alocar(midi, infos, perfil=driver)
     if estrito_mp3:
         diss_antes = _auditoria_dissonancia(colocadas)
@@ -7904,6 +8193,8 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
     ajustes_finais['reforco_pcm'] = bool(reforco_pcm)
     if mod_info is not None:
         ajustes_finais['mod_samples'] = mod_info['samples_pcm']
+    if samples_programa:
+        ajustes_finais['mod_samples'] = samples_programa
         comentario += (' Fonte .mod: samples traduzidos por '
                        'analise (PCM de verdade, patch FM '
                        'aproximado ou PSG; ver auditoria).')
@@ -7935,6 +8226,18 @@ def arranjar(entrada, dir_saida, titulo=None, amostra_seg=60,
                     comentario, guia, mp3_guia, ffmpeg, offset,
                     ajustes_base, furnace_bin, perfil=driver)
                 refinamento_info['timbre'] = timbre_info
+                # timbre devolve ajustes a partir da base: preserva
+                # sample de programa/.mod, vocal e reforço PCM
+                if samples_programa:
+                    ajustes_finais['mod_samples'] = samples_programa
+                elif mod_info is not None:
+                    ajustes_finais['mod_samples'] = \
+                        mod_info['samples_pcm']
+                if vocal_chunks:
+                    ajustes_finais['vocal'] = dict(
+                        chunks=vocal_chunks,
+                        steps_compasso=vocal_steps_compasso, canal=6)
+                ajustes_finais['reforco_pcm'] = bool(reforco_pcm)
             except (RuntimeError, ErroUso) as e:
                 refinamento_info['timbre'] = dict(
                     aplicado=False,
@@ -8214,6 +8517,15 @@ def main(argv=None):
                     help='pasta de patches nomeados pela '
                          'familia/funcao (piano.syx, melodia.tfi, '
                          'baixo.opm...)')
+    ap.add_argument('--sample-programa', action='append',
+                    default=[], metavar='PROGRAMA=ARQUIVO',
+                    help='sample de verdade (.sf2 preset do '
+                         'programa, ou .wav) p/ tocar no PCM as '
+                         'notas daquele programa GM, no lugar do '
+                         'patch FM (ex.: 55=Impact_Hit.sf2 troca '
+                         'o Orchestral Hit pelo sample); '
+                         'prioridade no PCM, bateria cai p/ '
+                         'fallback no mesmo passo')
     ap.add_argument('--furnace', default=None,
                     help='caminho do executável do Furnace '
                          '(exports opcionais)')
@@ -8382,7 +8694,8 @@ def main(argv=None):
             patches=dict(patch=args.patch,
                          patch_familia=args.patch_familia,
                          patches=args.patches),
-            mod_sample=args.mod_sample)
+            mod_sample=args.mod_sample,
+            sample_programa=args.sample_programa)
     except ErroUso as e:
         print('Erro: %s' % e, file=sys.stderr)
         return 2
