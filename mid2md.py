@@ -520,7 +520,7 @@ def _dx7_env(op, carrier, tl_ref):
     """Envelope/nível DX7 (0-99) -> parâmetros YM2612."""
     r, l = op['rates'], op['levels']
     if carrier:
-        tl = _clamp(4 + (tl_ref - op['out']) * 1.2, 0, 90)
+        tl = _clamp(7 + (tl_ref - op["out"]) * 1.2, 0, 90)
     else:
         # nível do modulador = índice de modulação; escala
         # logarítmica aproximada dos dois chips
