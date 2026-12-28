@@ -10,6 +10,13 @@
 # TensorFlow — a variante [onnx] é o caminho leve).
 basic-pitch[onnx]
 #
-# Opcional, só p/ --separar (stems antes de transcrever; pesado,
-# traz PyTorch + modelo):
+# Stems no áudio sem MIDI (--separar, padrão quando instalado):
+# Demucs htdemucs via audio-separator — o mesmo instalador do
+# --vocal (requirements-vocal.txt). Pesado: PyTorch + modelo
+# baixado na primeira execução; separação em CPU leva minutos
+# por música e fica em cache por hash do áudio.
+audio-separator[cpu]
+#
+# Alternativa clássica ao audio-separator p/ os stems (o
+# executável demucs também é detectado):
 # demucs
