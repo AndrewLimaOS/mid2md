@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [Português abaixo](#português).
 
+## [Unreleased]
+
+### Added
+
+- **FLAC guide support**: the audio guide (`--mp3`, now also
+  `--guia`) accepts `.flac` — and, through the same ffmpeg decode
+  path, `.wav`/`.ogg`/`.m4a` — everywhere an MP3 guide worked
+  (strict mode, refinement, `--vocal`). Unsupported guide formats
+  now fail with a clear error.
+
 ## [0.1.0] - 2026-12-28
 
 First public release. MID2MD was built and tested on 2026-12-27/28
@@ -110,6 +120,16 @@ Todas as mudanças relevantes do MID2MD estão documentadas neste
 arquivo. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o
 projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
+
+## [Não lançado]
+
+### Adicionado
+
+- **Suporte a guia FLAC**: o áudio-guia (`--mp3`, agora também
+  `--guia`) aceita `.flac` — e, pelo mesmo caminho de decodificação
+  via ffmpeg, `.wav`/`.ogg`/`.m4a` — em tudo que aceitava guia
+  MP3 (modo estrito, refinamento, `--vocal`). Formato de guia não
+  suportado agora falha com erro claro.
 
 ## [0.1.0] - 2026-12-28
 

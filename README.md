@@ -31,6 +31,80 @@ Version history: [`CHANGELOG.md`](CHANGELOG.md) (current: v0.1.0,
 An original example lives in `exemplos/` (a MIDI composed for this
 repository plus the generated arrangement).
 
+### Installation
+
+MID2MD runs on **Windows, macOS and Linux** with **Python 3**
+(3.10 or newer recommended). The core uses only the standard
+library; optional features add optional tools (below).
+
+**1. Install Python 3**
+
+- Windows: download from [python.org](https://www.python.org/downloads/)
+  and tick **"Add python.exe to PATH"** during setup.
+- macOS: download from [python.org](https://www.python.org/downloads/)
+  or `brew install python`.
+- Linux: `sudo apt install python3` (Debian/Ubuntu),
+  `sudo dnf install python3` (Fedora) or
+  `sudo pacman -S python` (Arch).
+
+Check it worked: `python3 --version` (on Windows, `python --version`).
+
+**2. Download MID2MD**
+
+```sh
+git clone https://github.com/AndrewLimaOS/mid2md.git
+cd mid2md
+```
+
+No Git? Use the green **Code → Download ZIP** button on GitHub and
+unzip it anywhere.
+
+**3. Run it**
+
+Easiest: drag a `.mid` (or `.mod`, or audio) file onto the launcher
+for your system — `MID2MD.bat` (Windows), `MID2MD.command` (macOS)
+or `mid2md.sh` (Linux). It creates a `song-mid2md` folder next to
+your file with the arrangement. On macOS/Linux, if the launcher
+refuses to run, make it executable once: `chmod +x mid2md.sh`.
+
+From the terminal:
+
+```sh
+python3 mid2md.py song.mid -o output_folder
+# single-file zipapp, same options:
+python3 mid2md.pyz song.mid -o output_folder
+```
+
+First test with the bundled original example:
+
+```sh
+python3 mid2md.py exemplos/vidro-e-sol.mid -o teste
+```
+
+**4. Optional tools, per feature**
+
+- **ffmpeg** — audio guide in `.flac`/`.wav`/`.ogg`/`.m4a` and
+  `.mp3`/`.flac` exports: [ffmpeg.org](https://ffmpeg.org/download.html),
+  or `winget install ffmpeg` / `brew install ffmpeg` /
+  `sudo apt install ffmpeg`.
+- **Furnace Tracker** — renders `.vgm`/`.vgz`/`.wav` from the
+  generated `.fur`: [github.com/tildearrow/furnace](https://github.com/tildearrow/furnace).
+  Without it you still get the editable `.fur`.
+- **Audio without MIDI** (transcription): `pip install -r requirements-mp3.txt`
+- **Stems and vocals** (Demucs / Mel-Band Roformer separation):
+  `pip install -r requirements-vocal.txt` — the vocal model is
+  ~913 MB and separation on CPU is slow (minutes per song); this
+  is optional and only used with `--vocal` or stem transcription.
+
+**Common problems**
+
+- "python is not recognized" (Windows): reinstall Python with
+  **"Add python.exe to PATH"** ticked, or use the `py` launcher:
+  `py mid2md.py song.mid`.
+- macOS blocks the launcher: right-click → Open, once.
+- No audio exports: install ffmpeg and Furnace (above); the `.fur`
+  and audit are always generated.
+
 ### Philosophy: an arranger that listens and decides, not a mixer
 
 > MID2MD must not just mix one MIDI with another: it has to listen
@@ -63,12 +137,15 @@ python3 mid2md.py <input.mid> -o <output_dir> --driver pcm
 python3 mid2md.py <input.mid> -o <output_dir> --driver smps
 python3 mid2md.py <input.mid> -o <output_dir> --driver smps --loop
 
-# MIDI + MP3 guide: strict mode + REFINEMENT against the guide are
-# the DEFAULT (proven main source, rejections, harmonic filter,
-# structure/dynamics/drums/timbre/pan/echo measured against the
-# MP3); --sem-refinar turns refinement off; --sem-estrito goes back
-# to free mixing (not recommended)
+# MIDI + audio guide: strict mode + REFINEMENT against the guide
+# are the DEFAULT (proven main source, rejections, harmonic
+# filter, structure/dynamics/drums/timbre/pan/echo measured
+# against the guide); --sem-refinar turns refinement off;
+# --sem-estrito goes back to free mixing (not recommended).
+# The guide may be .mp3/.flac/.wav/.ogg/.m4a (decoded via ffmpeg);
+# --guia is an alias for --mp3, e.g. --guia <guide.flac>
 python3 mid2md.py <input.mid> --mp3 <guide.mp3> -o <output_dir>
+python3 mid2md.py <input.mid> --guia <guide.flac> -o <output_dir>
 python3 mid2md.py <input.mid> --mp3 <guide.mp3> --sem-refinar -o <output_dir>
 
 # Optional vocals: the guide's voice, separated with Mel-Band
@@ -804,6 +881,80 @@ v0.1.0, 28/12/2026).
 Exemplo original em `exemplos/` (MIDI composto para este
 repositório + arranjo gerado).
 
+### Instalação
+
+O MID2MD roda em **Windows, macOS e Linux** com **Python 3**
+(3.10 ou mais novo recomendado). O núcleo usa só a biblioteca
+padrão; recursos opcionais pedem ferramentas opcionais (abaixo).
+
+**1. Instale o Python 3**
+
+- Windows: baixe em [python.org](https://www.python.org/downloads/)
+  e marque **"Add python.exe to PATH"** na instalação.
+- macOS: baixe em [python.org](https://www.python.org/downloads/)
+  ou `brew install python`.
+- Linux: `sudo apt install python3` (Debian/Ubuntu),
+  `sudo dnf install python3` (Fedora) ou
+  `sudo pacman -S python` (Arch).
+
+Confira: `python3 --version` (no Windows, `python --version`).
+
+**2. Baixe o MID2MD**
+
+```sh
+git clone https://github.com/AndrewLimaOS/mid2md.git
+cd mid2md
+```
+
+Sem Git? Use o botão verde **Code → Download ZIP** no GitHub e
+descompacte onde quiser.
+
+**3. Rode**
+
+Mais fácil: arraste um `.mid` (ou `.mod`, ou áudio) para o lançador
+do seu sistema — `MID2MD.bat` (Windows), `MID2MD.command` (macOS)
+ou `mid2md.sh` (Linux). Ele cria uma pasta `musica-mid2md` ao lado
+do arquivo com o arranjo. No macOS/Linux, se o lançador não rodar,
+torne executável uma vez: `chmod +x mid2md.sh`.
+
+Pelo terminal:
+
+```sh
+python3 mid2md.py musica.mid -o pasta_saida
+# zipapp de arquivo único, mesmas opções:
+python3 mid2md.pyz musica.mid -o pasta_saida
+```
+
+Primeiro teste com o exemplo original incluído:
+
+```sh
+python3 mid2md.py exemplos/vidro-e-sol.mid -o teste
+```
+
+**4. Ferramentas opcionais, por recurso**
+
+- **ffmpeg** — guia de áudio em `.flac`/`.wav`/`.ogg`/`.m4a` e
+  exports `.mp3`/`.flac`: [ffmpeg.org](https://ffmpeg.org/download.html),
+  ou `winget install ffmpeg` / `brew install ffmpeg` /
+  `sudo apt install ffmpeg`.
+- **Furnace Tracker** — renderiza `.vgm`/`.vgz`/`.wav` do `.fur`
+  gerado: [github.com/tildearrow/furnace](https://github.com/tildearrow/furnace).
+  Sem ele, o `.fur` editável sai do mesmo jeito.
+- **Áudio sem MIDI** (transcrição): `pip install -r requirements-mp3.txt`
+- **Stems e vocal** (separação Demucs / Mel-Band Roformer):
+  `pip install -r requirements-vocal.txt` — o modelo vocal tem
+  ~913 MB e a separação em CPU é lenta (minutos por música); é
+  opcional e só entra com `--vocal` ou transcrição por stems.
+
+**Problemas comuns**
+
+- "python não é reconhecido" (Windows): reinstale o Python com
+  **"Add python.exe to PATH"** marcado, ou use o lançador `py`:
+  `py mid2md.py musica.mid`.
+- macOS bloqueia o lançador: clique com botão direito → Abrir, uma vez.
+- Sem exports de áudio: instale ffmpeg e Furnace (acima); o `.fur`
+  e a auditoria sempre são gerados.
+
 ### Filosofia: arranjador que ouve e decide, não misturador
 
 > O MID2MD não pode só misturar um MIDI com outro: ele tem que
@@ -836,12 +987,15 @@ python3 mid2md.py <entrada.mid> -o <dir_saida> --driver pcm
 python3 mid2md.py <entrada.mid> -o <dir_saida> --driver smps
 python3 mid2md.py <entrada.mid> -o <dir_saida> --driver smps --loop
 
-# MIDI + MP3 guia: modo estrito + REFINAMENTO contra o guia são o
-# PADRÃO (fonte principal provada, rejeições, filtro harmônico,
-# estrutura/dinâmica/bateria/timbre/pan/eco medidos contra o MP3);
-# --sem-refinar desliga o refinamento; --sem-estrito volta à
-# mistura livre (não recomendado)
+# MIDI + áudio-guia: modo estrito + REFINAMENTO contra o guia são
+# o PADRÃO (fonte principal provada, rejeições, filtro harmônico,
+# estrutura/dinâmica/bateria/timbre/pan/eco medidos contra o
+# guia); --sem-refinar desliga o refinamento; --sem-estrito volta
+# à mistura livre (não recomendado). O guia pode ser
+# .mp3/.flac/.wav/.ogg/.m4a (decodificado via ffmpeg); --guia é
+# alias de --mp3, ex.: --guia <guia.flac>
 python3 mid2md.py <entrada.mid> --mp3 <guia.mp3> -o <dir_saida>
+python3 mid2md.py <entrada.mid> --guia <guia.flac> -o <dir_saida>
 python3 mid2md.py <entrada.mid> --mp3 <guia.mp3> --sem-refinar -o <dir_saida>
 
 # Vários MIDIs da mesma música (seleção dos melhores instrumentos)
