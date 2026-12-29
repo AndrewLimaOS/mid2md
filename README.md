@@ -372,10 +372,11 @@ python3 mid2md.py song.mid --mp3 guide.mp3 \
 
 Arrangement rules with vocals:
 
-- **Substitution**: where there is voice, the instrument that was
-  playing its role (FM melody + PSG melody double/echo) steps
-  aside — no doubling the voice. In instrumental passages, the FM
-  melody returns.
+- **Substitution**: where there is voice, only the voice plays the
+  lead role — FM melody, counter-melody, high-register harmony
+  from lead families (sax/reed/brass/solo strings) and PSG melody
+  double/echo step aside, with no doubling or alternating against
+  the phrase. In instrumental passages, the FM melody returns.
 - **Drums**: kick stays on **PCM1**; snare/tom/crash/clap move from
   PCM2 to the **noise** channel in vocal bars (winning over
   hat/ride on the same step) and return to PCM2 where there is no
@@ -537,7 +538,11 @@ the MIDI has Orchestral Hit. It has PCM priority, the channel
 stays reserved for 4 steps so drums do not cut its tail, and
 SF2 root key/tuning/attenuation are honored. Guitar channels
 that turn into a solo in a section are likewise promoted to FM
-counter-melody with the guitar patch, never left as quiet PSG.
+counter-melody with the guitar patch, never left as quiet PSG:
+same-pitch plus octave-up FM doubling at full volume, octave-up
+PSG doubling, and strong accompaniment ducking (the rhythm
+guitar's volume floor drops with the ducking, so it cannot mask
+the solo with the same distortion timbre).
 
 ### Tracker .mod: sample -> instrument translator (`--mod-sample`)
 
@@ -1224,9 +1229,11 @@ python3 mid2md.py musica.mid --mp3 guia.mp3 \
 
 Regras do arranjo com vocal:
 
-- **Substituição**: onde há voz, o instrumento que fazia o papel
-  dela (melodia FM + dobra/eco PSG da melodia) sai de cena — sem
-  dobrar a voz. Nos trechos instrumentais, a melodia FM volta.
+- **Substituição**: onde há voz, só a voz faz o papel solista —
+  melodia FM, contramelodia, harmonia aguda de família solista
+  (sax/reed/brass/cordas solo) e dobra/eco PSG da melodia saem de
+  cena, sem dobrar nem alternar com a frase. Nos trechos
+  instrumentais, a melodia FM volta.
 - **Bateria**: kick continua no **PCM1**; snare/tom/crash/clap
   migram do PCM2 para o **noise** nos compassos com voz (vencendo
   hat/ride no mesmo passo) e voltam ao PCM2 onde não há voz.
@@ -1385,7 +1392,10 @@ fica reservado por 4 passos p/ a bateria não cortar a cauda, e
 raiz/afinação/atenuação do SF2 são respeitadas. Canal de
 guitarra que vira solo num trecho também é promovido a
 contramelodia FM com patch de guitarra, nunca fica como PSG
-quietinho.
+quietinho: dobra FM na mesma altura e uma oitava acima no volume
+máximo, dobra PSG uma oitava acima e ducking forte do
+acompanhamento (o piso de volume da guitarra base cai junto com
+o ducking, p/ não mascarar o solo com o mesmo timbre).
 
 ### Tracker .mod: tradutor sample -> instrumento (`--mod-sample`)
 
@@ -1700,3 +1710,27 @@ e compare com `exemplos/vidro-e-sol-md.mp3` /
    brilho/volumes globais medidos contra o guia inteiro.
 4. Pitch bend no DualPCM via efeitos do Furnace; andamento
    variável por seção.
+
+## Graphical interface (Qt) / Interface gráfica (Qt)
+
+EN: `mid2md_gui.py` is a Qt (PySide6) window for Windows, Linux and
+macOS: drag .mid/.mod/audio files in, pick the driver
+(DualPCM/PCM/SMPS), optional MP3/FLAC guide, optional vocals and a
+patches folder, press Convert and read the same log + `auditoria.json`
+as the CLI, with a button to open the output folder. Install with
+`pip install -r requirements-gui.txt`, then run `MID2MD-GUI.bat`
+(Windows), `./mid2md-gui.sh` (Linux/macOS) or
+`python mid2md_gui.py`. A windowed single-file build is available via
+`pyinstaller packaging/mid2md-gui.spec` (the same executable also runs
+the CLI with `--cli`). The CLI itself stays stdlib-only.
+
+PT: `mid2md_gui.py` é uma janela Qt (PySide6) para Windows, Linux e
+macOS: arraste arquivos .mid/.mod/áudio, escolha o driver
+(DualPCM/PCM/SMPS), guia MP3/FLAC opcional, vocal opcional e pasta de
+patches, aperte Converter e leia o mesmo log + `auditoria.json` da
+CLI, com botão para abrir a pasta de saída. Instale com
+`pip install -r requirements-gui.txt` e rode `MID2MD-GUI.bat`
+(Windows), `./mid2md-gui.sh` (Linux/macOS) ou
+`python mid2md_gui.py`. Executável único sem console:
+`pyinstaller packaging/mid2md-gui.spec` (o mesmo executável roda a CLI
+com `--cli`). A CLI continua só com a stdlib.

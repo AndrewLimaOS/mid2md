@@ -6,9 +6,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [Português abaixo](#português).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- **Qt graphical interface** (`mid2md_gui.py`, PySide6, Windows/Linux/
+  macOS): drag-and-drop files, driver/guide/vocals/patches options,
+  convert button, CLI log + audit view and open-output-folder button.
+  Launchers `MID2MD-GUI.bat` / `mid2md-gui.sh`, `requirements-gui.txt`
+  and a windowed PyInstaller spec (`packaging/mid2md-gui.spec`).
 
 ### Fixed
+
+- **Vocal phrase vs. melody instrument**: the vocal map now uses
+  hysteresis — a sung phrase extends over neighbouring bars with
+  weaker voice (RMS >= 15% of peak: breaths, phrase entry/exit)
+  and covers a 1-bar pause between sung bars. Where there is a
+  phrase, only the voice plays the lead role: FM melody,
+  counter-melody, high-register harmony from lead families
+  (sax/reed/brass/solo strings), PSG melody doubling/echo and
+  detected guitar solo are removed; the melody instrument only
+  returns in truly instrumental sections. (Removing only the
+  melody left a synth-strings counter-melody and high brass
+  sounding like a sax competing with the voice.)
+- **Rhythm/solo guitar presence**: rhythm guitar (power chords)
+  now outranks harmony for FM channels (most of its notes used
+  to fall to square-wave PSG and vanish), with a 2-carrier
+  high-feedback `dist` patch, volume floor, center pan and no
+  darkening from timbre refinement. Guitar solos use a cutting
+  `solo_dist` patch, same-pitch plus octave-up FM doubling at
+  full volume, octave-up PSG doubling and strong accompaniment
+  ducking (-20 FM columns; the rhythm guitar's volume floor now
+  drops with the ducking instead of cancelling it and masking
+  the solo with the same distortion timbre).
 
 - **SF2 program-sample tuning sign**: coarse/fine tune are added
   to the played pitch, so the effective root is
@@ -147,6 +177,28 @@ projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 ## [Não lançado]
 
 ### Corrigido
+
+- **Frase vocal x instrumento da melodia**: o mapa vocal agora
+  usa histerese — a frase cantada estende-se pelos compassos
+  vizinhos com voz mais fraca (RMS >= 15% do pico: respiros,
+  entrada/saída da frase) e cobre pausa de 1 compasso entre
+  compassos cantados. Onde há frase, só a voz faz o papel
+  solista: melodia FM, contramelodia, harmonia aguda de família
+  solista (sax/reed/brass/cordas solo), dobra/eco PSG da melodia
+  e solo de guitarra detectado saem; o instrumento da melodia só
+  volta em trecho instrumental de verdade. (Remover só a melodia
+  deixava contramelodia de cordas synth e brass agudo soando
+  como sax competindo com a voz.)
+- **Presença da guitarra base/solo**: guitarra rítmica (power
+  chords) agora passa a harmonia na disputa por canais FM (a
+  maioria das notas caía em PSG quadrado e sumia), com patch
+  `dist` de 2 carriers e feedback alto, piso de volume, centro
+  e sem escurecer no refinamento de timbre. Solo de guitarra
+  usa patch `solo_dist` que corta, dobra FM na mesma altura e
+  uma oitava acima no volume máximo, dobra PSG uma oitava acima
+  e ducking forte do acompanhamento (-20 colunas FM; o piso de
+  volume da guitarra base agora cai junto com o ducking, em vez
+  de anulá-lo e mascarar o solo com o mesmo timbre).
 
 - **Sinal da afinação de sample SF2 de programa**: afinação
   grossa/fina é somada à altura tocada, então a raiz efetiva é

@@ -322,8 +322,20 @@ PATCHES = {
                    (5, 2, 30, 12, 6, 0, 0, 7), (5, 3, 30, 12, 6, 0, 0, 7)]),
     'cordas': (5, 1, [(1, 1, 22, 17, 6, 0, 0, 7), (1, 1, 20, 17, 6, 0, 0, 7),
                       (5, 2, 27, 15, 6, 0, 0, 7), (5, 1, 23, 15, 6, 0, 0, 7)]),
-    'dist': (0, 6, [(1, 1, 18, 31, 7, 1, 0, 6), (1, 1, 22, 31, 7, 1, 0, 6),
-                    (1, 1, 24, 31, 8, 1, 0, 6), (1, 1, 18, 31, 6, 1, 0, 6)]),
+    # dist: 2 carriers (alg 4) com feedback alto — o patch antigo
+    # (alg 0, 1 carrier TL18) era fino e a guitarra base sumia na
+    # mix mesmo alocada em FM (feedback do ouvido, Oversoul).
+    'dist': (4, 7, [(1, 1, 10, 31, 8, 2, 1, 6), (1, 1, 0, 31, 7, 2, 1, 6),
+                    (2, 3, 18, 31, 9, 2, 1, 6), (1, 1, 5, 31, 7, 2, 1, 6)]),
+    # solo de guitarra: dist que corta — carriers no teto,
+    # modulador mult 2 forte p/ harmônicos de distorção reais.
+    # fundamental forte (modulador mult 2) + harmônicos de
+    # distorção; modulador mult 3/5 forte afinou o solo e derrubou
+    # a banda 250-1000 Hz em 5 dB no stem (medido 29/12/2026)
+    'solo_dist': (4, 7, [(1, 2, 4, 31, 8, 2, 1, 6),
+                         (1, 1, 0, 31, 7, 2, 1, 6),
+                         (2, 3, 10, 31, 9, 2, 1, 6),
+                         (1, 1, 0, 31, 7, 2, 1, 6)]),
     'muted': (4, 2, [(1, 1, 20, 31, 16, 10, 5, 8), (1, 1, 20, 31, 15, 9, 5, 8),
                      (3, 3, 29, 31, 16, 10, 5, 8), (1, 1, 26, 31, 15, 9, 5, 8)]),
     'baixo': (4, 4, [(1, 1, 14, 31, 9, 1, 0, 6), (1, 1, 8, 31, 8, 1, 0, 6),
@@ -2297,12 +2309,20 @@ def alocar(midi, infos, perfil='dualpcm'):
             n['solo_guitarra'] = True
             solo_guitarra_notas += 1
         n['funcao'] = funcao
+        # guitarra base (power chords) é instrumento em destaque,
+        # não enchimento: prioridade acima da harmonia p/ garantir
+        # FM (antes 60% das notas caíam em PSG quadrado e a
+        # guitarra sumia — feedback do ouvido, Oversoul 29/12).
+        n['guitarra'] = familia_nota in (
+            'dist', 'guitarra_limpa', 'muted', 'violao')
         n['prioridade'] = (PRIORIDADE_FUNCAO[funcao]
                            + _papel_acorde(
                                n['pitch'],
                                baixo_por_passo.get(n['start_step']))
                            + n['velocity'] / 127.0 * 3
-                           + (15 if n.get('solo_guitarra') else 0))
+                           + (15 if n.get('solo_guitarra') else 0)
+                           + (20 if n['guitarra'] and
+                              funcao == 'ritmica' else 0))
     melodicas.sort(key=lambda n: (n['start_step'], -n['prioridade'],
                                   -n['pitch']))
     colocadas = []                 # notas alocadas (dicts novos)
@@ -2342,6 +2362,11 @@ def alocar(midi, infos, perfil='dualpcm'):
             # eco/dobra, nunca a voz principal do solo)
             pref = [0, 1, 2, 3] + [a for a in pref
                                     if a not in (0, 1, 2, 3)]
+        elif n.get('guitarra') and n['funcao'] == 'ritmica':
+            # guitarra base nos FM de harmonia/ritmica; PSG só se
+            # todos os FM estiverem ocupados por prioridade maior
+            pref = [3, 2, 1] + [a for a in pref
+                                if a not in (3, 2, 1)]
         if n.get('forcar_psg') and prof['psg_lista']:
             # sample .mod de onda quadrada: PSG é a tradução
             # (baixo quadrado prefere o PSG de apoio grave)
@@ -2352,8 +2377,9 @@ def alocar(midi, infos, perfil='dualpcm'):
                 p for p in pref if p not in prof['psg_lista']]
         mapeado = mapa_secao.get((secao, n['channel'],
                                   n.get('voice_rank', 0)))
-        if n.get('solo_guitarra'):
-            mapeado = None  # casa antiga da rítmica não vale p/ solo
+        if n.get('solo_guitarra') or (
+                n.get('guitarra') and mapeado in prof['psg_alvos']):
+            mapeado = None  # casa antiga/PSG não vale p/ guitarra
         if mapeado is not None and mapeado in pref:
             pref = [mapeado] + [p for p in pref if p != mapeado]
         alvo_escolhido = None
@@ -2942,8 +2968,13 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
         chave = ('fm', familia)
         if chave not in registro:
             registro[chave] = len(instrumentos)
+            # guitarra não escurece com o brilho do refinamento:
+            # a iteração de timbre mira o espectro da mix e já
+            # enterrou a distorção (brilho +8 = modulador fraco)
+            brilho_fam = min(brilho, 0) if familia in (
+                'dist', 'solo_dist') else brilho
             instrumentos.append(_ins_fm('FM ' + familia, familia,
-                                        brilho=brilho,
+                                        brilho=brilho_fam,
                                         fb_delta=fb_delta))
         return registro[chave]
 
@@ -2999,16 +3030,49 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
                 str(k): v for k, v in sorted(pan_canal.items())}
     linhas = [dict() for _ in range(n_canais)]
     linhas_onset = {}
+    # solo de guitarra: presença de melodia, não de contramelodia.
+    # Feedback do ouvido (Oversoul 29/12/2026): solo já em FM mas
+    # inaudível na mix — patch 'dist' é 1 carrier TL18 e a base de
+    # volume da contramelodia (112-2) fica ~10 dB abaixo da melodia.
+    # Solo usa patch 'lead' (2 carriers, ataque/harmônicos), volume
+    # no teto, centro, e o acompanhamento abaixa (ducking leve)
+    # nos compassos do solo p/ ele sentar na frente.
+    solo_passos = set()
+    for c in colocadas:
+        if c.get('solo_guitarra'):
+            solo_passos.update(range(c['start_step'],
+                                     c['end_step']))
+    mix_info['solo_guitarra_presenca'] = dict(
+        notas=sum(1 for c in colocadas if c.get('solo_guitarra')),
+        patch='solo_dist', volume_coluna=127, pan='centro',
+        ducking_acompanhamento_colunas_fm=20,
+        ducking_acompanhamento_colunas_psg=5,
+        dobra_fm='mesma altura + oitava acima, volume 127',
+        dobra_psg='oitava acima, volume 15',
+        notas_acompanhamento_rebaixadas=0,
+        dobras_psg=0, dobras_fm=0)
+    mix_info['guitarra_base_presenca'] = dict(
+        notas=sum(1 for c in colocadas
+                  if c.get('guitarra') and c['funcao'] == 'ritmica'),
+        notas_fm=sum(1 for c in colocadas
+                     if c.get('guitarra')
+                     and c['funcao'] == 'ritmica' and c['alvo'] <= 4),
+        patch='dist (2 carriers, feedback 7)',
+        volume_piso_coluna=118)
     for c in colocadas:
         alvo = c['alvo']
         familia = c.get('familia_mod') or \
             familia_do_programa(c['program'])
         if c['funcao'] == 'melodia' and familia == 'dist':
             familia = 'lead'  # presença da melodia sobre a base
+        if c.get('solo_guitarra') and familia in (
+                'dist', 'guitarra_limpa', 'muted', 'violao'):
+            familia = 'solo_dist'  # solo na frente, dist que corta
         familia = _familia_efetiva(c['funcao'], familia)
         pitch_out = c['pitch_out']
         reducao = 0
-        if c['funcao'] in ('harmonia', 'contramelodia', 'arpejo'):
+        if c['funcao'] in ('harmonia', 'contramelodia', 'arpejo') \
+                and not c.get('solo_guitarra'):
             mel = melodia_por_passo.get(c['start_step'])
             if mel is not None and pitch_out > mel + 12 and familia in (
                     'pad', 'coro', 'cordas', 'cordas_ensemble',
@@ -3018,17 +3082,46 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
             elif mel is not None and pitch_out > mel + 4:
                 reducao = 7
                 mix_info['harmonia_volume_reduzido_registro'] += 1
+        # ducking forte: acompanhamento abaixa de verdade nos
+        # passos do solo (ducking leve de 8 colunas não bastou no
+        # ouvido: piano/brass/guitarra base mascaravam o solo).
+        # Vale p/ nota que sobrepõe o solo, não só a que começa
+        # nele; baixo abaixa pouco, melodia abaixa médio.
+        duck = 0
+        if solo_passos and not c.get('solo_guitarra') and \
+                any(p in solo_passos for p in range(
+                    c['start_step'], c['end_step'])):
+            if c['funcao'] in ('harmonia', 'ritmica', 'arpejo',
+                               'contramelodia'):
+                duck = 20 if alvo <= 4 else 5
+            elif c['funcao'] == 'melodia':
+                duck = 12 if alvo <= 4 else 3
+            elif c['funcao'] == 'baixo':
+                duck = 6 if alvo <= 4 else 2
+            mix_info['solo_guitarra_presenca'][
+                'notas_acompanhamento_rebaixadas'] += 1
         if alvo <= 4:
             ins = ins_fm(familia)
             delta = int(vol_funcao.get(c['funcao'], 0))
-            vol = max(90 if delta >= 0 else 86, min(127, _vol_fm(
+            vol = max(78 if duck else 90 if delta >= 0 else 86, min(127, _vol_fm(
                 c['funcao'], c['velocity'], c['cc7'], c['cc11'])
-                - reducao + delta))
+                - reducao + delta - duck))
+            if c.get('solo_guitarra'):
+                vol = 127  # teto: solo é a melodia do trecho
+            elif c.get('guitarra') and c['funcao'] == 'ritmica':
+                # guitarra base na frente do acompanhamento
+                # (piso mesmo após refinamento/vocal rebaixarem)
+                piso = 114 if (ajustes.get('vocal') or {}).get(
+                    'chunks') else 118
+                # durante o solo o piso cai junto com o ducking:
+                # guitarra base no piso anulava o ducking e
+                # mascarava o solo com o mesmo timbre de distorção
+                vol = max(piso - duck, vol)
         elif c.get('preenchimento'):
             variante = c['preenchimento']['variante']
             ins = ins_psg(variante)
             vol = max(7, min(13, c['preenchimento']['volume']
-                             + vol_psg_delta))
+                             + vol_psg_delta - duck))
         else:
             variante = ('sino' if familia in ('sino', 'harpa',
                                               'celesta', 'marimba')
@@ -3039,9 +3132,15 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
             vol = max(8, min(15, _vol_psg(c['funcao'],
                                            c['velocity'])
                              - (2 if reducao else 0)
-                             + vol_psg_delta))
+                             + vol_psg_delta - duck))
+            if c.get('solo_guitarra') or (
+                    c.get('guitarra') and c['funcao'] == 'ritmica'):
+                vol = 15  # guitarra que sobrou no PSG, no teto
         linha = (pitch_out + 48, ins, vol)
-        if alvo <= 4:
+        if alvo <= 4 and not c.get('solo_guitarra') and not (
+                c.get('guitarra') and c['funcao'] == 'ritmica'):
+            # guitarra base no centro: pan duro de um lado só
+            # some em caixa mono/fone um lado
             pan = pan_canal.get(c.get('channel'),
                                 pan_alvo.get(alvo))
             if pan in ('esquerda', 'direita'):
@@ -3062,6 +3161,9 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
     # eco curto da melodia no PSG de apoio (refinamento: só se o
     # guia for reverberante; volume baixo, canal livre, sem lama)
     eco = ajustes.get('eco_melodia') or {}
+    _voc = ajustes.get('vocal') or {}
+    _comp_vocal = set(_voc.get('chunks') or {})
+    _steps_vocal = int(_voc.get('steps_compasso') or 16)
     if eco:
         delay = int(eco.get('delay_passos', 2))
         vol_eco = int(eco.get('volume', 9))
@@ -3075,6 +3177,8 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
             passo = c['start_step'] + delay
             if passo >= total_steps:
                 continue
+            if passo // _steps_vocal in _comp_vocal:
+                continue  # eco da melodia não compete com a voz
             for alvo_eco in psg_lista:
                 if passo not in ocupados[alvo_eco]:
                     linhas[alvo_eco][passo] = (
@@ -3088,6 +3192,65 @@ def montar_linhas(colocadas, hits_bateria, total_steps, ajustes=None,
                         ocupados[alvo_eco].add(fim_eco)
                     mix_info['eco_melodia_notas'] += 1
                     break
+    # dobras FM do solo: mesma altura (corpo/fundamental) E uma
+    # oitava acima (corta a mix), canais FM livres pela nota
+    # inteira, volume no teto. Só a oitava afinava o solo (banda
+    # 250-1000 Hz -4,7 dB no stem, medido 29/12/2026); só a mesma
+    # altura não separava do acompanhamento.
+    if solo_passos:
+        ins_dobra_fm = ins_fm('solo_dist')
+        for c in colocadas:
+            if not c.get('solo_guitarra'):
+                continue
+            ini, fim = c['start_step'], min(c['end_step'],
+                                            total_steps)
+            if fim <= ini:
+                continue
+            usados = {c['alvo']}
+            for desloc in (48, 60):
+                for alvo_dobra in (1, 2, 3, 0):
+                    if alvo_dobra in usados:
+                        continue
+                    if any(p in linhas[alvo_dobra]
+                           for p in range(ini, fim)):
+                        continue
+                    linhas[alvo_dobra][ini] = (
+                        max(60, min(156, c['pitch_out'] + desloc)),
+                        ins_dobra_fm, 127)
+                    if fim < total_steps and \
+                            fim not in linhas[alvo_dobra]:
+                        linhas[alvo_dobra][fim] = (
+                            180, ins_dobra_fm, None)
+                    usados.add(alvo_dobra)
+                    mix_info['solo_guitarra_presenca'][
+                        'dobras_fm'] += 1
+                    break
+    # dobra PSG audível do solo de guitarra (mesma altura, volume
+    # 12/15, só em canal livre pela nota inteira): reforça o ataque
+    # do solo sem virar a voz principal — o FM lead manda.
+    if solo_passos and psg_lista:
+        ins_dobra = ins_psg('eco')
+        for c in colocadas:
+            if not c.get('solo_guitarra'):
+                continue
+            ini, fim = c['start_step'], min(c['end_step'],
+                                            total_steps)
+            if fim <= ini:
+                continue
+            for alvo_dobra in psg_lista:
+                if any(p in linhas[alvo_dobra]
+                       for p in range(ini, fim)):
+                    continue
+                linhas[alvo_dobra][ini] = (
+                    max(60, min(156, c['pitch_out'] + 60)),
+                    ins_dobra, 15)
+                if fim < total_steps and \
+                        fim not in linhas[alvo_dobra]:
+                    linhas[alvo_dobra][fim] = (180, ins_dobra,
+                                               None)
+                mix_info['solo_guitarra_presenca'][
+                    'dobras_psg'] += 1
+                break
 
     def _vol_pcm(base):
         return max(100, min(127, base + vol_bateria_delta))
@@ -5305,13 +5468,130 @@ def _ler_vocal_pcm(path, ffmpeg=None):
     return saida
 
 
+def _alinhamento_fino_guia(guia, midi, offset_seg, ffmpeg=None):
+    """Offset fino (<1 s) + deriva guia x MIDI, por onsets.
+
+    O modo estrito só aplica offset >= 1 s em quadros de 0,5 s; um
+    guia 0,37 s adiantado (Oversoul, ouvido do Athrio 29/12/2026:
+    "voz não sincronizada nem adaptada ao andamento") passava como
+    offset 0 e a voz cantava quase um beat antes da banda, com
+    deriva de ~47 ms ao longo da música. Aqui o fluxo de energia
+    do guia (saltos de 10 ms) é correlacionado com o envelope de
+    onsets do MIDI em janelas de 30 s; o ajuste linear lag(t)
+    (guia = MIDI + offset_seg + lag) alimenta a leitura dos chunks
+    vocais compasso a compasso, com esticamento proporcional à
+    deriva (sem mudar o tom de forma audível: deriva < 0,2%).
+    Sem correlação confiável, lag = 0 (comportamento anterior)."""
+    vazio = dict(offset_fino_seg=0.0, deriva=0.0,
+                 deriva_ms_por_min=0.0, janelas=[],
+                 correlacao_global=0.0,
+                 metodo='sem correlação confiável; lag 0')
+    try:
+        amostras, sr, _metodo = _decodificar_guia(guia, ffmpeg)
+    except ErroUso:
+        return vazio
+    if not amostras or sr <= 0:
+        return vazio
+    hop = 0.01
+    n = int(len(amostras) / sr / hop)
+    if n < 3000:
+        return vazio
+    energia = []
+    for i in range(n):
+        # índices exatos por salto (int(sr*hop) acumularia deriva
+        # de ~0,5 s ao longo da música e mataria a correlação)
+        ini = int(i * hop * sr)
+        fim = int((i + 1) * hop * sr)
+        trecho = amostras[ini:fim]
+        energia.append(math.sqrt(
+            sum(x * x for x in trecho) / max(1, len(trecho))))
+    fluxo = [0.0] + [max(0.0, math.log(energia[i] + 1e-6)
+                          - math.log(energia[i - 1] + 1e-6))
+                     for i in range(1, n)]
+    onsets = [0.0] * n
+    for nota in midi['notes']:
+        t = _tick_para_seg(midi, nota['start_tick'])
+        i = int(t / hop)
+        if 0 <= i < n:
+            onsets[i] += nota['velocity'] / 127.0
+    def _suavizar(v):
+        return [(v[max(0, i - 1)] + v[i]
+                 + v[min(len(v) - 1, i + 1)]) / 3.0
+                for i in range(len(v))]
+    fluxo = _suavizar(fluxo)
+    onsets = _suavizar(onsets)
+    base = int(round(offset_seg / hop))
+
+    def _melhor_lag(t0, t1):
+        a, b = int(t0 / hop), int(t1 / hop)
+        melhor = (0.0, 0)
+        for lag in range(-100, 101):
+            g = fluxo[a + base + lag:b + base + lag]
+            v = onsets[a:b]
+            if len(g) != len(v) or len(g) < 100:
+                continue
+            mg = sum(g) / len(g)
+            mv = sum(v) / len(v)
+            num = sum((x - mg) * (y - mv) for x, y in zip(g, v))
+            den = math.sqrt(
+                sum((x - mg) ** 2 for x in g)
+                * sum((y - mv) ** 2 for y in v)) or 1e-9
+            corr = num / den
+            if corr > melhor[0]:
+                melhor = (corr, lag)
+        return melhor  # (correlação, lag em saltos de 10 ms)
+
+    dur = min(n * hop, midi['duration_sec'] + abs(offset_seg))
+    corr_global, lag_global = _melhor_lag(5.0, max(10.0, dur - 5.0))
+    if corr_global < 0.12:
+        vazio['correlacao_global'] = round(corr_global, 3)
+        return vazio
+    janelas = []
+    t = 0.0
+    while t + 30.0 <= dur:
+        corr, lag = _melhor_lag(t, t + 30.0)
+        if corr >= 0.12 and abs(lag - lag_global) <= 20:
+            janelas.append(dict(inicio_seg=round(t, 1),
+                                lag_seg=round(lag * hop, 3),
+                                correlacao=round(corr, 3)))
+        t += 30.0
+    if len(janelas) >= 3:
+        # ajuste linear ponderado pela correlação: lag = a + b*t
+        pesos = [j['correlacao'] for j in janelas]
+        ts = [j['inicio_seg'] + 15.0 for j in janelas]
+        ls = [j['lag_seg'] for j in janelas]
+        sw = sum(pesos)
+        mt = sum(p * x for p, x in zip(pesos, ts)) / sw
+        ml = sum(p * y for p, y in zip(pesos, ls)) / sw
+        den = sum(p * (x - mt) ** 2 for p, x in zip(pesos, ts))
+        deriva = (sum(p * (x - mt) * (y - ml)
+                      for p, x, y in zip(pesos, ts, ls)) / den
+                  if den else 0.0)
+        deriva = max(-0.002, min(0.002, deriva))
+        a = ml - deriva * mt
+    else:
+        a, deriva = lag_global * hop, 0.0
+    a = max(-1.0, min(1.0, a))
+    return dict(
+        offset_fino_seg=round(a, 3), deriva=round(deriva, 6),
+        deriva_ms_por_min=round(deriva * 60000.0, 1),
+        janelas=janelas,
+        correlacao_global=round(corr_global, 3),
+        metodo='fluxo de energia do guia x onsets do MIDI, '
+               'janelas de 30 s, lag linear lag(t); chunk vocal '
+               'lê o guia em offset + compasso + lag(t) e estica '
+               'pela deriva')
+
+
 def _preparar_vocal(guia, modelo, stem_pronto, midi, offset_seg,
                     n_compassos, limiar_rel, ffmpeg=None):
     """Separa (ou reaproveita) a voz e monta chunks por compasso.
 
     Devolve (chunks {compasso: bytes u8}, info). Compasso c do
-    arranjo lê a voz do guia em offset_seg + c * seg_compasso
-    (mesmo alinhamento do modo estrito). Mapa vocal: RMS do
+    arranjo lê a voz do guia em offset_seg + c * seg_compasso +
+    lag fino(t), com esticamento pela deriva medida
+    (_alinhamento_fino_guia): a voz entra no andamento do arranjo,
+    não no relógio cru do arquivo do guia. Mapa vocal: RMS do
     compasso >= limiar_rel * maior RMS e acima de um piso absoluto
     (guia instrumental não vira "vocal" de ruído)."""
     if stem_pronto:
@@ -5330,17 +5610,71 @@ def _preparar_vocal(guia, modelo, stem_pronto, midi, offset_seg,
     num, den = midi['time_sig']
     seg_compasso = num * 4.0 / den * 60.0 / midi['bpm']
     amostras_compasso = int(round(seg_compasso * SR_VOCAL))
+    # sincronia fina: offset <1 s + deriva do guia contra o MIDI
+    alinhamento = _alinhamento_fino_guia(
+        guia if guia and os.path.exists(guia) else stem_path,
+        midi, offset_seg, ffmpeg=ffmpeg)
+    lag0 = alinhamento['offset_fino_seg']
+    deriva = alinhamento['deriva']
+
+    def _trecho_alinhado(fonte, c):
+        """Compasso c da voz no andamento do arranjo: lê a fonte
+        em offset + c*seg + lag(c*seg), esticando pela deriva.
+        Devolve (trecho, amostras_válidas_da_fonte)."""
+        t_arr = c * seg_compasso
+        ini_seg = offset_seg + t_arr + lag0 + deriva * t_arr
+        ini = ini_seg * SR_VOCAL
+        passo = (1.0 + deriva)  # amostras fonte por amostra saída
+        trecho = []
+        validas = 0
+        for i in range(amostras_compasso):
+            pos = ini + i * passo
+            j = int(math.floor(pos))
+            if j < 0 or j >= len(fonte):
+                trecho.append(0.0)
+            else:
+                validas += 1
+                frac = pos - j
+                x0 = fonte[j]
+                x1 = fonte[j + 1] if j + 1 < len(fonte) else x0
+                trecho.append(x0 + (x1 - x0) * frac)
+        return trecho, validas
+
     rms_compassos = []
     for c in range(n_compassos):
-        ini = int(round((offset_seg + c * seg_compasso) * SR_VOCAL))
-        trecho = amostras[max(0, ini):ini + amostras_compasso] \
-            if ini >= 0 else []
-        rms = (math.sqrt(sum(x * x for x in trecho) / len(trecho))
-               if trecho else 0.0)
+        trecho, validas = _trecho_alinhado(amostras, c)
+        # RMS sobre a parte que existe na fonte (como antes do
+        # alinhamento fino: zero de preenchimento não rebaixa o
+        # mapa vocal dos compassos da borda)
+        rms = math.sqrt(sum(x * x for x in trecho)
+                        / validas) if validas else 0.0
         rms_compassos.append(rms)
     maior = max(rms_compassos) if rms_compassos else 0.0
     limiar = max(0.008, limiar_rel * maior)
-    com_vocal = [c for c, r in enumerate(rms_compassos) if r >= limiar]
+    sementes = [c for c, r in enumerate(rms_compassos) if r >= limiar]
+    # Frase vocal com histerese: o limiar alto acha o núcleo da
+    # frase; a frase se estende pelos compassos vizinhos com voz
+    # mais fraca (respiro, entrada/saída da frase) até o RMS cair
+    # abaixo de 15% do pico, e um compasso único de pausa entre
+    # dois compassos cantados entra na frase. Sem isso o sax
+    # preenchia os respiros e competia com a voz (Oversoul:
+    # compassos 1, 7, 9, 24, 61 com voz abaixo do limiar e sax
+    # tocando). Onde há frase, só voz; sax só em trecho
+    # instrumental de verdade.
+    limiar_frase = max(0.008, 0.15 * maior)
+    frase = set(sementes)
+    for c in sementes:
+        for passo_dir in (-1, 1):
+            d = c + passo_dir
+            while 0 <= d < n_compassos and d not in frase and \
+                    rms_compassos[d] >= limiar_frase:
+                frase.add(d)
+                d += passo_dir
+    for c in range(1, n_compassos - 1):
+        if c not in frase and c - 1 in frase and c + 1 in frase:
+            frase.add(c)  # respiro de 1 compasso dentro da frase
+    com_vocal = sorted(frase)
+    compassos_frase = [c for c in com_vocal if c not in sementes]
     if not com_vocal:
         raise ErroUso(
             '--vocal não achou voz no guia (maior RMS por compasso '
@@ -5364,12 +5698,7 @@ def _preparar_vocal(guia, modelo, stem_pronto, midi, offset_seg,
     chunks = {}
     fade = max(1, int(0.005 * SR_VOCAL))
     for c in com_vocal:
-        ini = int(round((offset_seg + c * seg_compasso) * SR_VOCAL))
-        trecho = v[max(0, ini):ini + amostras_compasso] \
-            if ini >= 0 else []
-        if ini < 0:
-            trecho = [0.0] * min(amostras_compasso, -ini) + trecho
-        trecho = trecho + [0.0] * (amostras_compasso - len(trecho))
+        trecho, _validas = _trecho_alinhado(v, c)
         dados = bytearray(amostras_compasso)
         for i, x in enumerate(trecho):
             g = 1.0
@@ -5386,11 +5715,18 @@ def _preparar_vocal(guia, modelo, stem_pronto, midi, offset_seg,
         stem_do_cache=bool(do_cache),
         limiar_relativo=limiar_rel,
         limiar_rms=round(limiar, 4),
+        limiar_frase_rms=round(limiar_frase, 4),
+        compassos_frase_histerese=[c + 1 for c in compassos_frase],
+        regra_frase=('núcleo RMS >= limiar; frase estende p/ '
+                     'vizinhos com RMS >= 15% do pico e cobre '
+                     'respiro de 1 compasso — onde há frase só '
+                     'voz, melodia FM fora'),
         compassos_total=n_compassos,
         compassos_com_vocal=[c + 1 for c in com_vocal],
         compassos_sem_vocal=[c + 1 for c in range(n_compassos)
                              if c not in chunks],
         rms_vocal_por_compasso=[round(r, 4) for r in rms_compassos],
+        alinhamento_fino=alinhamento,
         sample_vocal_bytes=sum(len(d) for d in chunks.values()),
         taxa_hz=SR_VOCAL, canal='PCM2',
         limites=[
@@ -5408,21 +5744,47 @@ def _aplicar_vocal(colocadas, hits, chunks, steps_compasso,
                    perfil='dualpcm'):
     """Substitui a melodia pela voz e migra a bateria do PCM2.
 
-    Onde há vocal: melodia FM e dobra de melodia PSG saem (a voz de
-    verdade assume o papel dela, sem dobrar); snare/tom/crash/clap
+    Onde há vocal: melodia FM, contramelodia, harmonia de família
+    solista em registro agudo (sax/reed/brass/metais/cordas solo —
+    soa como outro solista competindo com a voz) e dobra de melodia
+    PSG saem (a voz de verdade assume o papel dela, sem dobrar nem
+    alternar); snare/tom/crash/clap
     do PCM2 migram p/ o noise, vencendo hat/ride no mesmo passo.
     Onde não há vocal: nada muda (melodia volta, snare no PCM2)."""
     prof = PERFIS[perfil]
     noise_idx = prof['noise_idx']
     compassos_vocal = set(chunks)
     removidas = truncadas = dobras_removidas = 0
+    contra_removidas = harmonia_solista_removidas = 0
+    solo_rebaixado = 0
+    familias_solistas = ('sax', 'reed', 'brass', 'trompete',
+                         'trombone', 'clarinete', 'flauta',
+                         'cordas_solo', 'lead', 'lead_soft')
     novas_colocadas = []
     for c in colocadas:
+        # solo de guitarra detectado sobre compasso cantado não é
+        # solo: volta a acompanhamento (sem volume de melodia,
+        # sem dobra) p/ não competir com a voz
+        if c.get('solo_guitarra') and \
+                c['start_step'] // steps_compasso in compassos_vocal:
+            c = dict(c, solo_guitarra=False)
+            solo_rebaixado += 1
         comp_ini = c['start_step'] // steps_compasso
         comp_fim = (c['end_step'] - 1) // steps_compasso
         eh_dobra = (c.get('preenchimento') or {}).get('tipo') == \
             'dobra_melodia_psg2'
-        if c['funcao'] != 'melodia' and not eh_dobra:
+        # linha solista além da melodia: contramelodia inteira e
+        # harmonia de família solista aguda também competem com a
+        # voz (Oversoul: cordas synth da contramelodia e brass
+        # agudo soavam como sax sobre/alternando com a frase, mesmo
+        # com as 477 notas do sax removidas)
+        eh_contra = c['funcao'] == 'contramelodia'
+        eh_harmonia_solista = (
+            c['funcao'] == 'harmonia' and c['pitch'] >= 62 and
+            familia_do_programa(c.get('program') or 0)
+            in familias_solistas)
+        if c['funcao'] != 'melodia' and not eh_dobra and \
+                not eh_contra and not eh_harmonia_solista:
             novas_colocadas.append(c)
             continue
         if not any(comp in compassos_vocal
@@ -5433,7 +5795,12 @@ def _aplicar_vocal(colocadas, hits, chunks, steps_compasso,
             dobras_removidas += 1
             continue
         if comp_ini in compassos_vocal:
-            removidas += 1
+            if eh_contra:
+                contra_removidas += 1
+            elif eh_harmonia_solista:
+                harmonia_solista_removidas += 1
+            else:
+                removidas += 1
             continue
         # começou em compasso instrumental e invade o vocal: trunca
         primeiro_vocal = min(comp for comp in compassos_vocal
@@ -5442,6 +5809,10 @@ def _aplicar_vocal(colocadas, hits, chunks, steps_compasso,
         if c['end_step'] > c['start_step']:
             truncadas += 1
             novas_colocadas.append(c)
+        elif eh_contra:
+            contra_removidas += 1
+        elif eh_harmonia_solista:
+            harmonia_solista_removidas += 1
         else:
             removidas += 1
     # bateria: PCM2 (alvo 6) -> noise nos compassos com vocal
@@ -5486,6 +5857,10 @@ def _aplicar_vocal(colocadas, hits, chunks, steps_compasso,
     novos_hits = [por_chave[k] for k in sorted(por_chave)]
     info = dict(
         notas_melodia_fm_removidas=removidas,
+        notas_contramelodia_removidas_sobre_vocal=contra_removidas,
+        notas_harmonia_solista_removidas_sobre_vocal=(
+            harmonia_solista_removidas),
+        solo_guitarra_rebaixado_sobre_vocal=solo_rebaixado,
         notas_melodia_fm_truncadas=truncadas,
         dobras_melodia_psg_removidas=dobras_removidas,
         bateria_migrada_pcm2_para_noise=migrados,
@@ -8824,6 +9199,13 @@ def main(argv=None):
                  v['dobras_melodia_psg_removidas'],
                  v['bateria_migrada_pcm2_para_noise'],
                  v['sample_vocal_bytes'], v['taxa_hz']))
+        af = v.get('alinhamento_fino') or {}
+        if af:
+            print('  sincronia vocal: offset fino %+.3fs, deriva '
+                  '%+.1f ms/min (janelas %s)'
+                  % (af.get('offset_fino_seg', 0.0),
+                     af.get('deriva_ms_por_min', 0.0),
+                     [j['lag_seg'] for j in af.get('janelas', [])]))
     if auditoria.get('refinamento'):
         r = auditoria['refinamento']
         est = r['estrutura']
