@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [Português abaixo](#português).
 
+## [0.2.1] - 2026-12-30
+
+### Fixed
+
+- **Linux GUI "Illegal instruction" on old CPUs**: `requirements-gui.txt`
+  now pins `PySide6>=6.5,<6.10`. Qt 6.10+ official binaries raised the
+  CPU baseline and crash before opening on CPUs without AVX (reported on
+  a Positivo N14HV, Sandy Bridge, Debian 13). The `MID2MD-GUI-linux`
+  release asset is rebuilt with PySide6 6.9.x (old manylinux_2_28
+  baseline). Real-hardware confirmation is the reporter's test.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
@@ -173,6 +184,18 @@ Todas as mudanças relevantes do MID2MD estão documentadas neste
 arquivo. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o
 projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR/).
+
+## [0.2.1] - 2026-12-30
+
+### Corrigido
+
+- **GUI Linux "Instrução ilegal" em CPU antiga**: o
+  `requirements-gui.txt` agora fixa `PySide6>=6.5,<6.10`. Os binários
+  oficiais do Qt 6.10+ subiram a base de CPU e caem antes de abrir em
+  CPUs sem AVX (relato num Positivo N14HV, Sandy Bridge, Debian 13). O
+  executável `MID2MD-GUI-linux` da release foi remontado com PySide6
+  6.9.x (base antiga manylinux_2_28). A confirmação em hardware real é
+  o teste de quem relatou.
 
 ## [Não lançado]
 

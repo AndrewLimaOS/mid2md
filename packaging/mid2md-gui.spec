@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller da GUI Qt do MID2MD (Windows/Linux/macOS, sem console).
-Uso: pip install pyinstaller PySide6 && pyinstaller packaging/mid2md-gui.spec
+Uso: pip install pyinstaller -r requirements-gui.txt  # PySide6<6.10: base de CPU antiga, sem AVX && pyinstaller packaging/mid2md-gui.spec
 Gera dist/MID2MD-GUI (.exe no Windows). O mesmo executável roda a CLI
 com --cli, que é como a GUI converte em processo separado.
 """

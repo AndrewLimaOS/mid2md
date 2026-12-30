@@ -1722,7 +1722,11 @@ as the CLI, with a button to open the output folder. Install with
 (Windows), `./mid2md-gui.sh` (Linux/macOS) or
 `python mid2md_gui.py`. A windowed single-file build is available via
 `pyinstaller packaging/mid2md-gui.spec` (the same executable also runs
-the CLI with `--cli`). The CLI itself stays stdlib-only.
+the CLI with `--cli`). The CLI itself stays stdlib-only. `requirements-gui.txt` pins
+PySide6 < 6.10 on purpose: Qt 6.10+ official binaries raised the CPU
+baseline and crash with "Illegal instruction" on old CPUs without AVX
+(e.g. Sandy Bridge Celeron/Pentium); the Linux GUI release asset
+(`MID2MD-GUI-linux`) is built with PySide6 6.9.x for those machines.
 
 PT: `mid2md_gui.py` é uma janela Qt (PySide6) para Windows, Linux e
 macOS: arraste arquivos .mid/.mod/áudio, escolha o driver
@@ -1733,4 +1737,9 @@ CLI, com botão para abrir a pasta de saída. Instale com
 (Windows), `./mid2md-gui.sh` (Linux/macOS) ou
 `python mid2md_gui.py`. Executável único sem console:
 `pyinstaller packaging/mid2md-gui.spec` (o mesmo executável roda a CLI
-com `--cli`). A CLI continua só com a stdlib.
+com `--cli`). A CLI continua só com a stdlib. O `requirements-gui.txt` fixa
+PySide6 < 6.10 de propósito: os binários oficiais do Qt 6.10+ subiram
+a base de CPU e caem com "Instrução ilegal" em CPUs antigas sem AVX
+(ex.: Celeron/Pentium Sandy Bridge); o executável Linux da GUI na
+release (`MID2MD-GUI-linux`) é montado com PySide6 6.9.x pra essas
+máquinas.
